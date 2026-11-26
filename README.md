@@ -236,7 +236,7 @@ zipd info       <input>
 
 | Option              | Meaning                                                            |
 | ------------------- | ------------------------------------------------------------------ |
-| `--level N`         | Compression level `1..9` (default `6`). Ignored in `--store` mode. |
+| `--level N`         | Level `1..9` (default `6` gzip, `3` zstd). Ignored with `--store`. |
 | `--threads N`       | Worker count `0..128`; `0` = auto (default).                       |
 | `--chunk-size SIZE` | Independent block size, e.g. `256k`, `1MiB`; at most 1 GiB.        |
 | `--store`           | Store without compressing.                                         |
@@ -257,7 +257,7 @@ With one thread, input above 256 MiB becomes several frames or members.
 
 ### Examples
 
-Compress a file with default settings (level 6, real DEFLATE):
+Compress a file with default settings (gzip, level 6):
 
 ```sh
 zipd compress notes.txt -o notes.txt.gz

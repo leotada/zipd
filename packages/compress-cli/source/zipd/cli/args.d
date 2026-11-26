@@ -34,9 +34,14 @@ struct Options
     CompressionSettings settings;
 }
 
+/// Level used for ZSTD without `--level`, as in zstd itself. gzip keeps
+/// the library default (6), as gzip does.
+private enum uint zstdDefaultLevel = 3;
+
 Result!Options parseArgs(scope string[] argv) @safe
 {
     Options o;
+    bool explicitLevel;
     if (argv.length < 2)
         return failure!Options(ErrorKind.invalidArgs,
             "missing command (try `zipd compress <input> -o <output>`)");
@@ -116,6 +121,7 @@ Result!Options parseArgs(scope string[] argv) @safe
                     if (!p.ok)
                         return failure!Options(p.error.kind, p.error.message);
                     o.settings.level = p.value;
+                    explicitLevel = true;
                 }
                 break;
             case "--threads":
@@ -172,6 +178,9 @@ Result!Options parseArgs(scope string[] argv) @safe
         o.settings.codec = CodecId.zstd;
         o.settings.container = ContainerKind.zstd;
     }
+
+    if (!explicitLevel && o.settings.codec == CodecId.zstd)
+        o.settings.level = zstdDefaultLevel;
 
     o.settings.storeName = o.storeName;
     return success(o);
@@ -259,7 +268,7 @@ Usage:
   zipd info       <input>
 
 Options:
-  --level N         Compression level 1..9 (default 6; ignored in --store mode)
+  --level N         Compression level 1..9 (default 6 gzip, 3 zstd; ignored with --store)
   --threads N       Worker count 0..128, 0 = auto (default)
   --chunk-size SIZE Independent block size, e.g. 256k, 1m, 4m
   --codec NAME      deflate (gzip, default) or zstd; .zst output implies zstd
@@ -304,6 +313,21 @@ Options:
     r = parseArgs(["zipd", "compress", "in", "-o", "out", "--codec", "zstd"]);
     assert(r.ok && r.value.settings.container == ContainerKind.zstd);
     assert(!parseArgs(["zipd", "compress", "in", "-o", "o", "--codec", "x"]).ok);
+}
+
+@safe unittest
+{
+    // The default level depends on the codec; --level wins.
+    auto level(string[] extra...) @safe
+    {
+        return parseArgs(["zipd", "compress", "in"] ~ extra).value.settings.level;
+    }
+    assert(level("-o", "out.gz") == 6);
+    assert(level("-o", "out.zst") == 3);
+    assert(level("--stdout", "--codec", "zstd") == 3);
+    assert(level("-o", "out.zst", "--codec", "gzip") == 6);
+    assert(level("-o", "out.zst", "--level", "6") == 6);
+    assert(level("--level", "9", "-o", "out.zst") == 9);
 }
 
 @safe unittest
