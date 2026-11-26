@@ -14,6 +14,12 @@ import zipd.compressor.zph_v2_format : ZphV2Filter;
 
 @safe:
 
+private bool hasZeroByte64(ulong x) pure nothrow @nogc
+{
+    pragma(inline, true);
+    return ((x - 0x0101_0101_0101_0101uL) & ~x & 0x8080_8080_8080_8080uL) != 0;
+}
+
 private void applyBcjX86(
     bool encode,
     scope const(ubyte)[] src,
@@ -25,6 +31,22 @@ private void applyBcjX86(
     size_t i = 0;
     while (i + 5 <= n)
     {
+        if (cooldown == 0)
+        {
+            while (i + 8 <= n)
+            {
+                immutable ulong w = cast(ulong) load32LE(src, i)
+                    | (cast(ulong) load32LE(src, i + 4) << 32);
+                if (hasZeroByte64(w ^ 0xE8E8_E8E8_E8E8_E8E8uL)
+                    || hasZeroByte64(w ^ 0xE9E9_E9E9_E9E9_E9E9uL))
+                    break;
+                store32LE(dst, i, cast(uint) w);
+                store32LE(dst, i + 4, cast(uint)(w >> 32));
+                i += 8;
+            }
+            if (i + 5 > n)
+                break;
+        }
         immutable ubyte op = src[i];
         immutable ubyte msb = src[i + 4];
         if (cooldown == 0 && (op == 0xE8 || op == 0xE9)
@@ -130,7 +152,8 @@ void applyV2FilterEncode(
     final switch (filter)
     {
         case ZphV2Filter.none:
-            dst[0 .. src.length] = src[];
+            if (src !is dst[0 .. src.length])
+                dst[0 .. src.length] = src[];
             break;
         case ZphV2Filter.bcjX86:
             applyBcjX86(true, src, dst, baseIp);
@@ -167,7 +190,8 @@ void applyV2FilterDecode(
     final switch (filter)
     {
         case ZphV2Filter.none:
-            dst[0 .. src.length] = src[];
+            if (src !is dst[0 .. src.length])
+                dst[0 .. src.length] = src[];
             break;
         case ZphV2Filter.bcjX86:
             applyBcjX86(false, src, dst, baseIp);

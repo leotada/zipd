@@ -573,7 +573,8 @@ bool readV2SidxFooter(
 // Safe Non-Overlapping Match Copy
 
 /// Copies `len` bytes from `dst[pos - offset .. ]` to `dst[pos .. pos + len]`,
-/// repeating patterns when `offset < len`, without slice-overlap errors in `@safe` D.
+/// repeating patterns when `offset < len`, without overwriting past `pos + len`
+/// or triggering slice-overlap errors in `@safe` D.
 pragma(inline, true)
 void v2CopyMatch(
     scope ubyte[] dst,
@@ -587,30 +588,33 @@ void v2CopyMatch(
         return;
 
     immutable size_t from = pos - offset;
-    if (offset == 1)
+    if (offset >= 16)
     {
-        dst[pos .. pos + len] = dst[from];
-        return;
-    }
-
-    if (offset < 8)
-    {
-        ubyte[16] pat = void;
-        foreach (k; 0 .. 16)
-            pat[k] = dst[from + (k % offset)];
-        immutable size_t step = (16 / offset) * offset;
         size_t done = 0;
-        while (done + step <= len)
+        while (done + 16 <= len)
         {
-            dst[pos + done .. pos + done + step] = pat[0 .. step];
-            done += step;
+            dst[pos + done .. pos + done + 16] =
+                dst[from + done .. from + done + 16];
+            done += 16;
         }
-        if (done < len)
-            dst[pos + done .. pos + len] = pat[0 .. len - done];
+        if (done + 8 <= len)
+        {
+            dst[pos + done .. pos + done + 8] =
+                dst[from + done .. from + done + 8];
+            done += 8;
+        }
+        if (done + 4 <= len)
+        {
+            dst[pos + done .. pos + done + 4] =
+                dst[from + done .. from + done + 4];
+            done += 4;
+        }
+        foreach (k; done .. len)
+            dst[pos + k] = dst[from + k];
         return;
     }
 
-    if (offset < 16)
+    if (offset >= 8)
     {
         size_t done = 0;
         while (done + 8 <= len)
@@ -618,24 +622,84 @@ void v2CopyMatch(
             dst[pos + done .. pos + done + 8] = dst[from + done .. from + done + 8];
             done += 8;
         }
+        if (done + 4 <= len)
+        {
+            dst[pos + done .. pos + done + 4] = dst[from + done .. from + done + 4];
+            done += 4;
+        }
         foreach (k; done .. len)
             dst[pos + k] = dst[from + k];
         return;
     }
 
+    if (offset == 1)
+    {
+        dst[pos .. pos + len] = dst[from];
+        return;
+    }
+
+    ubyte[16] pat = void;
+    foreach (k; 0 .. 16)
+        pat[k] = dst[from + (k % offset)];
+    immutable size_t step = (16 / offset) * offset;
     size_t done = 0;
-    while (done + 16 <= len)
+    while (done + step <= len)
     {
-        dst[pos + done .. pos + done + 16] = dst[from + done .. from + done + 16];
-        done += 16;
+        dst[pos + done .. pos + done + step] = pat[0 .. step];
+        done += step;
     }
-    if (done + 8 <= len)
+    if (done < len)
+        dst[pos + done .. pos + len] = pat[0 .. len - done];
+}
+
+/// Copies 16 bytes from `src[sAt .. sAt + 16]` to `dst[dAt .. dAt + 16]` without slice-copy hooks.
+pragma(inline, true)
+package void v2Copy16At(
+    scope ubyte[] dst,
+    size_t dAt,
+    scope const(ubyte)[] src,
+    size_t sAt) pure nothrow @nogc
+{
+    immutable uint w0 = load32LE(src, sAt);
+    immutable uint w1 = load32LE(src, sAt + 4);
+    immutable uint w2 = load32LE(src, sAt + 8);
+    immutable uint w3 = load32LE(src, sAt + 12);
+    store32LE(dst, dAt, w0);
+    store32LE(dst, dAt + 4, w1);
+    store32LE(dst, dAt + 8, w2);
+    store32LE(dst, dAt + 12, w3);
+}
+
+/// Fast wildcopy variant for decoder window buffers with >= 16 bytes slack past `pos + len`.
+pragma(inline, true)
+package void v2CopyMatchWild(
+    scope ubyte[] dst,
+    size_t pos,
+    size_t offset,
+    size_t len) pure nothrow @nogc
+{
+    assert(offset >= 1 && offset <= pos);
+    assert(pos + len <= dst.length);
+    if (len == 0)
+        return;
+
+    if (offset >= 16 && pos + len + 16 <= dst.length)
     {
-        dst[pos + done .. pos + done + 8] = dst[from + done .. from + done + 8];
-        done += 8;
+        immutable size_t from = pos - offset;
+        if (len <= 16)
+        {
+            v2Copy16At(dst, pos, dst, from);
+            return;
+        }
+        size_t done = 0;
+        while (done < len)
+        {
+            v2Copy16At(dst, pos + done, dst, from + done);
+            done += 16;
+        }
+        return;
     }
-    foreach (k; done .. len)
-        dst[pos + k] = dst[from + k];
+    v2CopyMatch(dst, pos, offset, len);
 }
 
 // ------------------------------------------------------------------ //

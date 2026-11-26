@@ -25,7 +25,8 @@ import zipd.compressor.zph_tans : Tans1DecState, TansDecTable,
 import zipd.compressor.zph_v2_filters : applyV2FilterDecode;
 import zipd.compressor.zph_v2_format : ZphV2AlignMode, ZphV2BlockType,
     ZphV2Filter, ZphV2LitCoding, ZphV2LitContext, ZphV2LitTransform,
-    ZphV2SeqMode, readV2CtxMap, unpackV2BlockHeader, v2CopyMatch,
+    ZphV2SeqMode, readV2CtxMap, unpackV2BlockHeader, v2Copy16At,
+    v2CopyMatchWild,
     v2LenBaseTable, v2LenBitsTable, v2MlBaseTable, v2MlBitsTable, v2OfBucket,
     v2OffBaseTable, v2OffBitsTable, v2UpdateReps, zphV2AlignSymbols,
     zphV2AlignThreshold, zphV2BlockMax, zphV2FlagChecksum,
@@ -89,20 +90,30 @@ struct ZphV2Window
     size_t pos;
     size_t window;
     size_t cap;
+    size_t initialHint;
 
     /// Initialize window capacity bounds for a new frame.
-    void beginFrame(uint windowLog, bool hasContentSize, ulong contentSize) pure nothrow
+    void beginFrame(uint windowLog, bool hasContentSize, ulong contentSize,
+        size_t compBytesHint = 0) pure nothrow
     {
         window = cast(size_t) 1uL << windowLog;
         pos = 0;
 
-        immutable size_t stepCap = window >= (4u << 20)
-            ? (4u << 20)
-            : 2 * zphV2BlockMax;
+        immutable size_t stepCap = window >= (16u << 20)
+            ? (16u << 20)
+            : (window >= (4u << 20) ? (4u << 20) : 2 * zphV2BlockMax);
         ulong maxNeed = cast(ulong) window + stepCap + v2WindowSlack;
         if (hasContentSize && contentSize + v2WindowSlack < maxNeed)
             maxNeed = contentSize + v2WindowSlack;
         cap = cast(size_t) maxNeed;
+
+        // Bound initial pre-allocation safely by compressed frame bytes * 16.
+        size_t hint = compBytesHint > 0 ? compBytesHint * 16 : (16u << 20);
+        if (hint < (4u << 20))
+            hint = 4u << 20;
+        if (hint > cap)
+            hint = cap;
+        initialHint = hint;
     }
 
     /// Ensure room for `n` LZ output bytes plus `v2WindowSlack`, preserving
@@ -126,7 +137,9 @@ struct ZphV2Window
                     immutable size_t minStart = n + v2WindowSlack < 2 * zphV2BlockMax
                         ? 2 * zphV2BlockMax
                         : n + v2WindowSlack;
-                    want = cap < minStart ? cap : minStart;
+                    want = initialHint > minStart ? initialHint : minStart;
+                    if (want > cap)
+                        want = cap;
                 }
             }
             else
@@ -573,12 +586,12 @@ private ErrorInfo decodeV2LiteralsSection(
     final switch (context)
     {
         case ZphV2LitContext.order0:
-            ensureBuf(st.litBuf, pl.nContLit);
+            ensureBuf(st.litBuf, pl.nContLit + 16);
             return decodeSingleTansStream(blk, p, pl.nContLit, st.litDt, 0,
                 st.litBuf, 256);
 
         case ZphV2LitContext.batchO1:
-            ensureBuf(st.litBuf, pl.nContLit);
+            ensureBuf(st.litBuf, pl.nContLit + 16);
             return decodeO1TansStream(blk, p, pl.nContLit, st.litDt, st.litBuf);
 
         case ZphV2LitContext.pos4:
@@ -1053,10 +1066,9 @@ private ErrorInfo runV2FastBatchLoop(ZphV2LitTransform tr, StateT)(
             {
                 if (litIdx + litLen > pl.nContLit)
                     return corrupt("contLits underflow");
-                if (litLen <= 8)
+                if (litLen <= 16 && litIdx + 16 <= contSrc.length)
                 {
-                    foreach (k; 0 .. litLen)
-                        dst[o + k] = contSrc[litIdx + k];
+                    v2Copy16At(dst, o, contSrc, litIdx);
                 }
                 else
                 {
@@ -1082,10 +1094,9 @@ private ErrorInfo runV2FastBatchLoop(ZphV2LitTransform tr, StateT)(
                 {
                     if (litIdx + rem > pl.nContLit)
                         return corrupt("contLits underflow");
-                    if (rem <= 8)
+                    if (rem <= 16 && litIdx + 16 <= contSrc.length)
                     {
-                        foreach (j; 0 .. rem)
-                            dst[o + j] = contSrc[litIdx + j];
+                        v2Copy16At(dst, o, contSrc, litIdx);
                     }
                     else
                     {
@@ -1132,7 +1143,7 @@ private ErrorInfo runV2FastBatchLoop(ZphV2LitTransform tr, StateT)(
         if (offset == 0 || offset > maxDist)
             return corrupt("sequence offset out of window bounds");
 
-        v2CopyMatch(dst, o, offset, matchLen);
+        v2CopyMatchWild(dst, o, offset, matchLen);
         o += matchLen;
     }
 
@@ -1393,7 +1404,7 @@ private ErrorInfo runV2SlowPath(StateT)(
         if (offset == 0 || offset > maxDist)
             return corrupt("sequence offset out of window bounds");
 
-        v2CopyMatch(dst, cur.o, offset, matchLen);
+        v2CopyMatchWild(dst, cur.o, offset, matchLen);
         cur.o += matchLen;
     }
 
@@ -1597,7 +1608,7 @@ ErrorInfo zphV2DecodeFrame(
 
     at += h.headerBytes;
     st.resetFrame();
-    w.beginFrame(h.windowLog, h.hasContentSize, h.contentSize);
+    w.beginFrame(h.windowLog, h.hasContentSize, h.contentSize, src.length - at);
 
     Xxh64 xxh;
     if (h.hasChecksum)

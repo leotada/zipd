@@ -70,7 +70,7 @@ private struct Window
 
     bool flush() scope
     {
-        const ok = pos == flushed || sink(buf[flushed .. pos]);
+        const ok = pos == flushed || sink is null || sink(buf[flushed .. pos]);
         flushed = pos;
         return ok;
     }

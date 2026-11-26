@@ -7,6 +7,7 @@
 module zipd.compressor.xxhash;
 
 import core.bitop : rol;
+import std.bitmanip : littleEndianToNative;
 
 @safe:
 
@@ -18,26 +19,27 @@ private enum ulong prime5 = 0x27D4EB2F165667C5UL;
 
 private ulong rd64(scope const(ubyte)[] p) pure nothrow @nogc
 {
-    return cast(ulong) p[0]
-        | (cast(ulong) p[1] << 8)
-        | (cast(ulong) p[2] << 16)
-        | (cast(ulong) p[3] << 24)
-        | (cast(ulong) p[4] << 32)
-        | (cast(ulong) p[5] << 40)
-        | (cast(ulong) p[6] << 48)
-        | (cast(ulong) p[7] << 56);
+    pragma(inline, true);
+    return rd64At(p, 0);
+}
+
+private ulong rd64At(scope const(ubyte)[] p, size_t at) pure nothrow @nogc
+{
+    pragma(inline, true);
+    const ubyte[8] b = p[at .. at + 8];
+    return littleEndianToNative!ulong(b);
 }
 
 private ulong rd32(scope const(ubyte)[] p) pure nothrow @nogc
 {
-    return cast(ulong) p[0]
-        | (cast(ulong) p[1] << 8)
-        | (cast(ulong) p[2] << 16)
-        | (cast(ulong) p[3] << 24);
+    pragma(inline, true);
+    const ubyte[4] b = p[0 .. 4];
+    return littleEndianToNative!uint(b);
 }
 
 private ulong round(ulong acc, ulong input) pure nothrow @nogc
 {
+    pragma(inline, true);
     acc += input * prime2;
     acc = rol(acc, 31);
     return acc * prime1;
@@ -87,25 +89,44 @@ struct Xxh64
         {
             const fill = 32 - tailLen;
             tail[tailLen .. 32] = data[0 .. fill];
-            consumeStripe(tail[]);
+            consumeStripeAt(tail[], 0);
             data = data[fill .. $];
             tailLen = 0;
         }
-        while (data.length >= 32)
+        size_t pos = 0;
+        if (data.length >= 32)
         {
-            consumeStripe(data[0 .. 32]);
-            data = data[32 .. $];
+            ulong v0 = v[0];
+            ulong v1 = v[1];
+            ulong v2 = v[2];
+            ulong v3 = v[3];
+            immutable size_t lim = data.length - 32;
+            while (pos <= lim)
+            {
+                v0 = round(v0, rd64At(data, pos));
+                v1 = round(v1, rd64At(data, pos + 8));
+                v2 = round(v2, rd64At(data, pos + 16));
+                v3 = round(v3, rd64At(data, pos + 24));
+                pos += 32;
+            }
+            v[0] = v0;
+            v[1] = v1;
+            v[2] = v2;
+            v[3] = v3;
         }
-        tail[0 .. data.length] = data[];
-        tailLen = data.length;
+        immutable size_t rem = data.length - pos;
+        if (rem > 0)
+            tail[0 .. rem] = data[pos .. $];
+        tailLen = rem;
     }
 
-    private void consumeStripe(scope const(ubyte)[] s) pure nothrow @nogc
+    private void consumeStripeAt(scope const(ubyte)[] s, size_t at) pure nothrow @nogc
     {
-        v[0] = round(v[0], rd64(s[0 .. 8]));
-        v[1] = round(v[1], rd64(s[8 .. 16]));
-        v[2] = round(v[2], rd64(s[16 .. 24]));
-        v[3] = round(v[3], rd64(s[24 .. 32]));
+        pragma(inline, true);
+        v[0] = round(v[0], rd64At(s, at));
+        v[1] = round(v[1], rd64At(s, at + 8));
+        v[2] = round(v[2], rd64At(s, at + 16));
+        v[3] = round(v[3], rd64At(s, at + 24));
     }
 
     /// Final 64-bit hash (does not modify the accumulator).
