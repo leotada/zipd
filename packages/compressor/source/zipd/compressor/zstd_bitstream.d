@@ -16,11 +16,17 @@ import zipd.compressor.errors : Result, ErrorKind, success, failure;
 @safe:
 
 /// Backward bit reader over a borrowed slice.
+///
+/// Bits are cached in a 64-bit accumulator refilled one byte at a time
+/// from the end of the slice, so every source byte is loaded once.
 struct ZstdBackBitReader
 {
     private const(ubyte)[] src;
-    /// Number of data bits still unread; they are bits `0 .. remaining`.
-    private size_t remaining;
+    /// Bytes of `src` not loaded into `acc` yet (`src[0 .. pos]`).
+    private size_t pos;
+    /// The low `avail` bits are unread; the highest of them comes next.
+    private ulong acc;
+    private uint avail;
 
     /// Locate the sentinel bit. Fails if the last byte is zero or the
     /// slice is empty.
@@ -36,20 +42,41 @@ struct ZstdBackBitReader
                 "backward bitstream missing sentinel bit");
         ZstdBackBitReader r;
         r.src = slice;
-        r.remaining = (slice.length - 1) * 8 + cast(uint) bsr(cast(uint) last);
+        r.pos = slice.length - 1;
+        r.acc = last;
+        r.avail = cast(uint) bsr(cast(uint) last);
+        r.refill();
         return success(r);
+    }
+
+    /// Top up the accumulator. Afterwards at least 57 bits are buffered,
+    /// unless the stream holds fewer.
+    void refill() pure nothrow @nogc scope
+    {
+        while (avail <= 56 && pos > 0)
+        {
+            pos--;
+            acc = (acc << 8) | src[pos];
+            avail += 8;
+        }
+    }
+
+    /// Bits currently buffered (call `refill` first).
+    uint bufferedBits() const pure nothrow @nogc scope
+    {
+        return avail;
     }
 
     /// Unread data bits.
     size_t bitsRemaining() const pure nothrow @nogc scope
     {
-        return remaining;
+        return pos * 8 + avail;
     }
 
     /// True once every data bit has been consumed.
     bool isFinished() const pure nothrow @nogc scope
     {
-        return remaining == 0;
+        return avail == 0 && pos == 0;
     }
 
     /// Read `nBits` (0..32). Returns false (and consumes nothing) if
@@ -57,20 +84,14 @@ struct ZstdBackBitReader
     bool readBits(uint nBits, out uint value) pure nothrow @nogc scope
     {
         assert(nBits <= 32);
-        value = 0;
-        if (nBits == 0)
-            return true;
-        if (nBits > remaining)
-            return false;
-        const start = remaining - nBits;
-        const firstByte = start >> 3;
-        const lastByte = (remaining - 1) >> 3;
-        ulong acc = 0;
-        foreach (i; firstByte .. lastByte + 1)
-            acc |= cast(ulong) src[i] << ((i - firstByte) * 8);
-        acc >>= (start & 7);
-        value = cast(uint)(acc & ((1UL << nBits) - 1));
-        remaining = start;
+        if (nBits > avail)
+        {
+            refill();
+            if (nBits > avail)
+                return false;
+        }
+        avail -= nBits;
+        value = cast(uint)((acc >> avail) & ((1UL << nBits) - 1));
         return true;
     }
 
@@ -79,38 +100,52 @@ struct ZstdBackBitReader
     /// is returned (the "overflow" condition of the reference decoder).
     bool readBitsPadded(uint nBits, out uint value) pure nothrow @nogc scope
     {
-        assert(nBits <= 32);
-        if (nBits <= remaining)
-            return readBits(nBits, value);
-        const k = cast(uint) remaining;
-        uint hi = 0;
-        if (k > 0)
-            readBits(k, hi);
-        value = k == 0 ? 0 : hi << (nBits - k);
-        remaining = 0;
+        if (readBits(nBits, value))
+            return true;
+        value = peekBits(nBits);
+        avail = 0;
+        pos = 0;
         return false;
     }
 
     /// Peek `nBits` (0..32) without consuming; missing bits read as zero.
-    uint peekBits(uint nBits) const pure nothrow @nogc scope
+    uint peekBits(uint nBits) pure nothrow @nogc scope
     {
-        ZstdBackBitReader copy;
-        copy.src = src;
-        copy.remaining = remaining;
-        uint v;
-        copy.readBitsPadded(nBits, v);
-        return v;
+        assert(nBits <= 32);
+        if (nBits > avail)
+            refill();
+        const mask = (1UL << nBits) - 1;
+        if (nBits <= avail)
+            return cast(uint)((acc >> (avail - nBits)) & mask);
+        return cast(uint)((acc << (nBits - avail)) & mask);
+    }
+
+    /// Peek `nBits` the caller knows to be buffered.
+    uint peekBuffered(uint nBits) const pure nothrow @nogc scope
+    {
+        return cast(uint)(acc >> (avail - nBits)) & ((1u << nBits) - 1);
+    }
+
+    /// Discard `nBits` the caller knows to be buffered.
+    void skipBuffered(uint nBits) pure nothrow @nogc scope
+    {
+        avail -= nBits;
     }
 
     /// Discard `nBits`. Returns false (and drains) on overflow.
     bool skipBits(uint nBits) pure nothrow @nogc scope
     {
-        if (nBits > remaining)
+        if (nBits > avail)
         {
-            remaining = 0;
-            return false;
+            refill();
+            if (nBits > avail)
+            {
+                avail = 0;
+                pos = 0;
+                return false;
+            }
         }
-        remaining -= nBits;
+        avail -= nBits;
         return true;
     }
 }

@@ -20,13 +20,25 @@ import zipd.compressor.zstd_fse : FseNorm, FseDecodeTable,
 /// Longest Huffman code ZSTD allows.
 enum uint maxHuffmanBits = 11;
 enum uint huffmanTableSize = 1u << maxHuffmanBits;
+/// Fewest literals the 4-stream layout may carry (format document 0.3.9).
+enum size_t minLiterals4Streams = 6;
 
 /// Single-level decoding table indexed by the next `maxBits` stream bits.
 struct HuffmanTable
 {
     uint maxBits;
-    ubyte[huffmanTableSize] symbol;
-    ubyte[huffmanTableSize] numBits;
+    /// Cells packed as `symbol | numBits << 8`.
+    ushort[huffmanTableSize] cells;
+
+    ubyte symbol(size_t i) const pure nothrow @nogc
+    {
+        return cast(ubyte) cells[i];
+    }
+
+    ubyte numBits(size_t i) const pure nothrow @nogc
+    {
+        return cast(ubyte)(cells[i] >> 8);
+    }
 }
 
 private ErrorInfo corrupt(string m) pure nothrow @nogc
@@ -60,6 +72,15 @@ ErrorInfo buildHuffmanTable(ref HuffmanTable t, scope const(ubyte)[] weights)
         return corrupt("Huffman weights are not a complete tree");
     const lastWeight = cast(uint) bsr(rest) + 1;
 
+    // The least frequent symbols define the tree depth, so a complete
+    // tree always holds at least two of them (format document 0.4.1).
+    uint ones = lastWeight == 1 ? 1 : 0;
+    foreach (w; weights)
+        if (w == 1)
+            ones++;
+    if (ones < 2)
+        return corrupt("Huffman tree without symbols of weight 1");
+
     ubyte[256] all;
     all[0 .. n] = weights[];
     all[n] = cast(ubyte) lastWeight;
@@ -77,8 +98,7 @@ ErrorInfo buildHuffmanTable(ref HuffmanTable t, scope const(ubyte)[] weights)
                 continue;
             if (pos + len > (1u << maxBits))
                 return corrupt("Huffman table overflow");
-            t.symbol[pos .. pos + len] = cast(ubyte) s;
-            t.numBits[pos .. pos + len] = cast(ubyte) nb;
+            t.cells[pos .. pos + len] = cast(ushort)(s | (nb << 8));
             pos += len;
         }
     }
@@ -150,11 +170,27 @@ ErrorInfo huffDecodeStream(scope const(ubyte)[] stream,
         return corrupt("invalid backward bitstream");
     auto r = rr.value;
     const mb = t.maxBits;
-    foreach (ref d; dst)
+    size_t i = 0;
+
+    // Fast path: one refill always covers four 11-bit codes.
+    while (i + 4 <= dst.length)
     {
-        const idx = r.peekBits(mb);
-        d = t.symbol[idx];
-        if (!r.skipBits(t.numBits[idx]))
+        r.refill();
+        if (r.bufferedBits < 4 * maxHuffmanBits)
+            break;
+        static foreach (k; 0 .. 4)
+        {{
+            const c = t.cells[r.peekBuffered(mb)];
+            dst[i + k] = cast(ubyte) c;
+            r.skipBuffered(c >> 8);
+        }}
+        i += 4;
+    }
+    for (; i < dst.length; i++)
+    {
+        const c = t.cells[r.peekBits(mb)];
+        dst[i] = cast(ubyte) c;
+        if (!r.skipBits(c >> 8))
             return corrupt("Huffman stream overrun");
     }
     if (!r.isFinished())
@@ -168,6 +204,8 @@ ErrorInfo huffDecode4Streams(scope const(ubyte)[] payload,
 {
     if (payload.length < 6 + 4)
         return corrupt("truncated 4-stream Huffman payload");
+    if (dst.length < minLiterals4Streams)
+        return corrupt("literals too short for 4 streams");
     const s1 = cast(size_t) payload[0] | (cast(size_t) payload[1] << 8);
     const s2 = cast(size_t) payload[2] | (cast(size_t) payload[3] << 8);
     const s3 = cast(size_t) payload[4] | (cast(size_t) payload[5] << 8);
@@ -175,8 +213,6 @@ ErrorInfo huffDecode4Streams(scope const(ubyte)[] payload,
     if (s1 + s2 + s3 >= body_.length)
         return corrupt("bad Huffman jump table");
     const seg = (dst.length + 3) / 4;
-    if (3 * seg > dst.length)
-        return corrupt("literals too short for 4 streams");
 
     auto e = huffDecodeStream(body_[0 .. s1], t, dst[0 .. seg]);
     if (!e.ok) return e;
@@ -200,10 +236,10 @@ ErrorInfo huffDecode4Streams(scope const(ubyte)[] payload,
     assert(t.maxBits == 3);
     // w=1 symbols (0,1): 1 slot each, 3 bits. w=2 symbol 2: 2 slots, 2 bits.
     // w=3 symbol 3: 4 slots, 1 bit.
-    assert(t.symbol[0] == 0 && t.numBits[0] == 3);
-    assert(t.symbol[1] == 1 && t.numBits[1] == 3);
-    assert(t.symbol[2] == 2 && t.numBits[2] == 2);
-    assert(t.symbol[4] == 3 && t.numBits[4] == 1);
+    assert(t.symbol(0) == 0 && t.numBits(0) == 3);
+    assert(t.symbol(1) == 1 && t.numBits(1) == 3);
+    assert(t.symbol(2) == 2 && t.numBits(2) == 2);
+    assert(t.symbol(4) == 3 && t.numBits(4) == 1);
 }
 
 @safe unittest
@@ -238,9 +274,10 @@ ErrorInfo huffDecode4Streams(scope const(ubyte)[] payload,
     assert(!readHuffmanTreeDescription(empty, t).ok);
     immutable ubyte[] allZero = [127 + 2, 0x00];
     assert(!readHuffmanTreeDescription(allZero, t).ok);
-    immutable ubyte[] notPow2 = [127 + 2, 0x33]; // weights 3,3: rest=8-... bad
-    // total = 4+4 = 8 -> maxBits 4, rest = 8 -> last weight 4: valid.
-    assert(readHuffmanTreeDescription(notPow2, t).ok);
+    // Weights 3,3 and an inferred 4 add up to a power of two, but no
+    // symbol has weight 1.
+    immutable ubyte[] noWeightOne = [127 + 2, 0x33];
+    assert(!readHuffmanTreeDescription(noWeightOne, t).ok);
     immutable ubyte[] incomplete = [127 + 3, 0x13, 0x30]; // 1,3,3 -> total 9
     assert(!readHuffmanTreeDescription(incomplete, t).ok);
 }
