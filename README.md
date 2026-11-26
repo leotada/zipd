@@ -1,7 +1,8 @@
-# zipd — safe high-level D compressor (DEFLATE & Zstandard)
+# zipd — safe high-level D compressor (DEFLATE, Zstandard & ZPH)
 
 `zipd` is a 100% `@safe` D implementation of high-performance lossless compression
-codecs (RFC 1951 DEFLATE / gzip and RFC 8878 Zstandard / `.zst`), built with
+codecs (RFC 1951 DEFLATE / gzip and RFC 8878 Zstandard / `.zst`), plus ZPH
+(`.zph`), an experimental format of this project, built with
 `-preview=dip1000` and BSL-1.0 licensed. It lives in this repository's dub workspace.
 
 The only `@trusted` code in the project is confined to a single shim
@@ -34,6 +35,8 @@ this with a `grep` check.
     code tables, batch bit flushing, and custom GC integration ([`symgc`](https://github.com/leotada/symgc)).
   - Supports `--codec zstd`, `.zst` auto-detection, `--level 1..9`, `--threads N`,
     and full bidirectional interoperability with stock `zstd` / `unzstd`.
+- **ZPH — experimental hybrid format**: encoder, decoder, CLI. See
+  [ZPH](#zph-experimental-hybrid-format) below and `ZPH_FORMAT.md`.
 
 ## Zstandard baseline
 
@@ -81,6 +84,72 @@ fuzzing it accepted no input that libzstd rejected.
 `Repeat_Mode` FSE tables and treeless literals are part of RFC 8878 itself and
 are now emitted too. zstd's `fast`, `dfast` and binary-tree finders are not
 ported: levels that use them run zipd's hash chain with the same table sizes.
+
+## ZPH (experimental hybrid format)
+
+ZPH is a format of this project, not a standard: only zipd reads it, and
+version 1 may still change. It keeps zstd's design (LZ sequences, tANS
+tables sent per block and static within it) and adds what gives LZMA most
+of its ratio, without LZMA's bit-adaptive range coder: sub-literals
+(`L - byte[pos - rep0]`), several literal tables chosen by a cheap context,
+four interleaved tANS states, four repeat offsets with one-byte rep0
+matches, offset and length tables chosen by context, entropy-coded low
+offset bits, and optimal parsing over a binary-tree match finder. The full
+specification is `ZPH_FORMAT.md`.
+
+```sh
+zipd compress data.bin -o data.bin.zph            # .zph implies --codec zph
+zipd compress data.bin --codec zph --level 9 --threads 1 --stdout > data.zph
+zipd decompress data.bin.zph -o data.bin
+zipd info data.bin.zph
+```
+
+Levels 1-3 use a hash chain (greedy and lazy), 4-9 the optimal parser;
+6 is the default. Every frame carries an XXH64 of its content.
+
+### Results
+
+One thread, `tools/zph-benchmark.sh` on 40 MB of source code, binaries and
+logs and 15 MB of mixed data (AMD Ryzen 7 5700X). Compressed bytes:
+
+| Input | zph -6 | zph -9 | zipd zstd -9 | zstd -19 | xz -6 | xz -9 |
+|---|---:|---:|---:|---:|---:|---:|
+| source, 40 MB | 4,720,488 | 4,588,023 | 5,445,933 | 4,671,087 | 4,545,264 | 4,456,220 |
+| binaries, 40 MB | 5,565,691 | 5,440,422 | 6,812,317 | 5,897,968 | 4,999,880 | 4,995,936 |
+| logs, 40 MB | 794,546 | 722,759 (`-7`: 688,404) | 1,008,509 | 926,161 | 669,012 | 601,376 |
+| mixed, 15 MB | 7,015,362 | 6,955,993 | 7,212,914 | 7,044,825 | 6,897,800 | 6,898,468 |
+
+Time for 40 MB of binaries:
+
+| | zph -6 | zph -9 | zstd -19 | xz -6 |
+|---|---:|---:|---:|---:|
+| Compression | 26.0 s | 51.4 s | 13.8 s | 12.1 s |
+| Decompression | 0.26 s | 0.29 s | 0.06 s | 0.22 s |
+
+What this shows:
+
+- At level 9 ZPH beats `zstd -19` on every input: 22% smaller on logs (26%
+  at level 7), 8% on binaries, 1-2% on source and mixed data. It stays
+  about 1% above `xz -6` on source and mixed data, 3% on logs (level 7)
+  and 9% on binaries.
+- Decompression runs at 150-330 MB/s, 10-40% slower than zipd's own zstd
+  decoder. The gap to `zstd(1)` is mostly that of the decoder
+  implementation (portable `@safe` D, no SIMD). It is close to `xz` on
+  source and binaries and two to three times slower on logs.
+- Compression is slow: 2-4 times slower than `xz -6` (10 times at level 9
+  on logs). Match finding takes about 55% of the time and the optimal
+  parser 25%.
+- Level 9 is the best on source, binaries and mixed data, but on logs
+  level 7 is about 5% smaller: past a match length of 64 the parser
+  settles into worse parses there.
+
+With several threads each chunk is an independent frame, so the window
+never exceeds `--chunk-size`. With the default 1 MiB chunks, 40 MB of
+binaries come out 3% larger than with `--threads 1`; `--chunk-size 16m`
+keeps the threads and loses nothing.
+
+Not implemented yet: a radix match finder, BCJ/delta filters for
+executables, and reuse of tables across blocks.
 
 ## Benchmarks: zipd vs Native C Tools (zstd, gzip, pigz)
 
@@ -236,7 +305,8 @@ zipd info       <input>
 
 | Option              | Meaning                                                            |
 | ------------------- | ------------------------------------------------------------------ |
-| `--level N`         | Level `1..9` (default `6` gzip, `3` zstd). Ignored with `--store`. |
+| `--level N`         | Level `1..9` (default `6` gzip and zph, `3` zstd). Ignored with `--store`. |
+| `--codec NAME`      | `deflate`/`gzip` (default), `zstd` or `zph`; `.zst`/`.zph` outputs imply theirs. |
 | `--threads N`       | Worker count `0..128`; `0` = auto (default).                       |
 | `--chunk-size SIZE` | Independent block size, e.g. `256k`, `1MiB`; at most 1 GiB.        |
 | `--store`           | Store without compressing.                                         |
@@ -337,6 +407,12 @@ zipd compress notes.txt --stdout > notes.txt.gz
     compress-cli/           # `zipd` executable
   tests/
     compose.yml             # Podman service for full validation
+  ZPH_FORMAT.md             # ZPH format specification
   tools/
     interop-test.sh         # gzip <-> zipd round-trip matrix
+    zph-benchmark.sh        # ZPH vs zipd zstd, zstd(1) and xz(1)
 ```
+
+The ZPH codec is `zph_format.d` (codes, varints), `zph_ans.d` (tANS tables
+and prices), `zph_match.d` (hash chain and binary tree), `zph_enc.d` and
+`zph_dec.d` in `packages/compressor/source/zipd/compressor/`.
