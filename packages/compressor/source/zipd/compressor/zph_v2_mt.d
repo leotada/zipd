@@ -207,7 +207,6 @@ Result!size_t zphV2EncodeFrameMT(
     immutable size_t numGroups = (input.length + groupCap - 1) / groupCap;
 
     auto groups = new V2GroupPlan[numGroups];
-    auto lzInput = new ubyte[input.length];
 
     // Stage 0: parallel Sync-Group split + pre-filter + optional XXH64.
     ulong origHash = 0;
@@ -235,12 +234,12 @@ Result!size_t zphV2EncodeFrameMT(
             immutable size_t gEnd = gStart + groupCap < input.length
                 ? gStart + groupCap : input.length;
             groups[gi] = prepareV2SyncGroup(input, gStart, gEnd, blockCap,
-                cfg.enableSplit && !opts.disableBlockSplit, opts, lzInput);
+                cfg.enableSplit && !opts.disableBlockSplit, opts, null);
         }
     }
     else
     {
-        auto prepPool = new EncPrepPool(input, lzInput, groups, groupCap,
+        auto prepPool = new EncPrepPool(input, null, groups, groupCap,
             blockCap, cfg.enableSplit && !opts.disableBlockSplit, opts);
         auto pThs = new Thread[prepWorkers - 1];
         foreach (i; 0 .. prepWorkers - 1)
@@ -257,17 +256,39 @@ Result!size_t zphV2EncodeFrameMT(
     if (hashThread !is null)
         joinThread(hashThread);
 
+    bool anyFilter = false;
     V2BlockSpan[] activeSpans;
-    if (cfg.parser != V2ParserKind.lazy_)
+    foreach (ref gp; groups)
     {
-        foreach (gi; 0 .. numGroups)
+        if (gp.hasFilter)
+            anyFilter = true;
+        if (cfg.parser != V2ParserKind.lazy_)
         {
-            foreach (bi, kind; groups[gi].kinds)
+            foreach (bi, kind; gp.kinds)
             {
                 if (kind == V2BlockClass.compress)
-                    activeSpans ~= groups[gi].spans[bi];
+                    activeSpans ~= gp.spans[bi];
             }
         }
+    }
+
+    const(ubyte)[] lzInput = input;
+    if (anyFilter)
+    {
+        auto lzMut = new ubyte[input.length];
+        foreach (ref gp; groups)
+        {
+            if (gp.hasFilter)
+            {
+                lzMut[gp.gStart .. gp.gEnd] = gp.filteredGroup[];
+                gp.filteredGroup = null;
+            }
+            else
+            {
+                lzMut[gp.gStart .. gp.gEnd] = input[gp.gStart .. gp.gEnd];
+            }
+        }
+        lzInput = lzMut;
     }
 
     // Stage 1 + 2: parallel deterministic compact RMF.
@@ -608,7 +629,7 @@ ErrorInfo zphV2DecodeFrameMT(
     }
 
     ZphV2Window w;
-    w.beginFrame(h.windowLog, h.hasContentSize, h.contentSize);
+    w.beginFrame(h.windowLog, h.hasContentSize, h.contentSize, frameSrc.length);
     uint[zphV2NumReps] reps = zphV2InitialReps;
     ubyte[] filterBuf;
     Xxh64 xxh;
@@ -739,8 +760,10 @@ private final class DecFramePool
     const(V2FrameDesc)[] frames;
     size_t intraThreads;
     uint maxWindowLog;
+    bool discardOutput;
 
-    ubyte[][][] slotChunks;
+    ubyte[][] slotOutBuf;
+    size_t[] slotOutLen;
     ulong[] slotProduced;
     size_t[] slotFrame;
     bool[] slotReady;
@@ -752,7 +775,8 @@ private final class DecFramePool
     bool cancel;
 
     this(const(ubyte)[] src_, const(V2FrameDesc)[] frames_,
-        size_t activeSlots_, size_t intraThreads_, uint maxWindowLog_) @safe
+        size_t activeSlots_, size_t intraThreads_, uint maxWindowLog_,
+        bool discardOutput_) @safe
     {
         mtx = newMutex();
         cv = newCondition(mtx);
@@ -761,8 +785,10 @@ private final class DecFramePool
         activeSlots = activeSlots_;
         intraThreads = intraThreads_;
         maxWindowLog = maxWindowLog_;
+        discardOutput = discardOutput_;
 
-        slotChunks = new ubyte[][][activeSlots_];
+        slotOutBuf = new ubyte[][activeSlots_];
+        slotOutLen = new size_t[activeSlots_];
         slotProduced = new ulong[activeSlots_];
         slotFrame = new size_t[activeSlots_];
         slotFrame[] = size_t.max;
@@ -795,7 +821,7 @@ private void decFrameWorker(DecFramePool pool) @safe nothrow
                 pool.slotFrame[slot] = fi;
                 pool.slotReady[slot] = false;
                 pool.slotErr[slot] = noError;
-                pool.slotChunks[slot] = null;
+                pool.slotOutLen[slot] = 0;
                 pool.slotProduced[slot] = 0;
                 break;
             }
@@ -805,30 +831,62 @@ private void decFrameWorker(DecFramePool pool) @safe nothrow
 
         immutable auto fd = pool.frames[fi];
         const(ubyte)[] fSlice = pool.src[fd.off .. fd.off + fd.len];
-        ubyte[][] chunks;
+        ubyte[] outBuf = pool.discardOutput ? null : pool.slotOutBuf[slot];
+        size_t outLen = 0;
         ulong prod = 0;
         ErrorInfo err = noError;
 
         try
         {
-            bool collectSink(scope const(ubyte)[] part) @safe
+            ZphV2Sink fSink = null;
+            if (!pool.discardOutput)
             {
-                if (part.length > 0)
-                    chunks ~= part.dup;
-                return true;
+                if (outBuf.length == 0)
+                {
+                    ulong initCap = fd.len * 16uL;
+                    if (initCap < (1uL << 20))
+                        initCap = 1uL << 20;
+                    if (fd.hasContentSize && fd.contentSize < initCap)
+                        initCap = fd.contentSize;
+                    if (fd.hasContentSize && fd.contentSize <= (64uL << 20)
+                        && fd.contentSize <= fd.len * 32uL && fd.contentSize > initCap)
+                        initCap = fd.contentSize;
+                    if (initCap > (64uL << 20))
+                        initCap = 64uL << 20;
+                    outBuf = new ubyte[cast(size_t) initCap];
+                }
+
+                fSink = (scope const(ubyte)[] part) @safe {
+                    if (part.length == 0)
+                        return true;
+                    immutable size_t need = outLen + part.length;
+                    if (need > outBuf.length)
+                    {
+                        size_t newCap = outBuf.length * 2;
+                        if (newCap < need)
+                            newCap = need;
+                        auto bigger = new ubyte[newCap];
+                        if (outLen > 0)
+                            bigger[0 .. outLen] = outBuf[0 .. outLen];
+                        outBuf = bigger;
+                    }
+                    outBuf[outLen .. need] = part[];
+                    outLen = need;
+                    return true;
+                };
             }
 
             if (pool.intraThreads <= 1)
             {
                 size_t at = 0;
-                err = zphV2DecodeFrame(fSlice, at, w, st, &collectSink,
+                err = zphV2DecodeFrame(fSlice, at, w, st, fSink,
                     pool.maxWindowLog, prod);
                 if (err.ok && at != fSlice.length)
                     err = corrupt("trailing bytes inside sidx frame");
             }
             else
             {
-                err = zphV2DecodeFrameMT(fSlice, &collectSink,
+                err = zphV2DecodeFrameMT(fSlice, fSink,
                     pool.intraThreads, pool.maxWindowLog, prod);
             }
         }
@@ -838,7 +896,8 @@ private void decFrameWorker(DecFramePool pool) @safe nothrow
         }
 
         mutexLock(pool.mtx);
-        pool.slotChunks[slot] = chunks;
+        pool.slotOutBuf[slot] = outBuf;
+        pool.slotOutLen[slot] = outLen;
         pool.slotProduced[slot] = prod;
         pool.slotErr[slot] = err;
         pool.slotReady[slot] = true;
@@ -993,8 +1052,9 @@ Result!ZphDecodeResult zphDecodeToSinkMT(
 
     immutable size_t intraThreads = threads / activeFrames >= 1
         ? threads / activeFrames : 1;
+    immutable bool discardOut = sink is null;
     auto pool = new DecFramePool(src, frames, activeFrames, intraThreads,
-        maxWindowLog);
+        maxWindowLog, discardOut);
     immutable size_t nWorkers = activeFrames < threads ? activeFrames : threads;
     auto workers = new Thread[nWorkers];
     foreach (i; 0 .. nWorkers)
@@ -1013,8 +1073,8 @@ Result!ZphDecodeResult zphDecodeToSinkMT(
             condWait(pool.cv);
         immutable ErrorInfo fErr = pool.slotErr[slot];
         immutable ulong fProd = pool.slotProduced[slot];
-        ubyte[][] chunks = pool.slotChunks[slot];
-        pool.slotChunks[slot] = null;
+        ubyte[] outBuf = pool.slotOutBuf[slot];
+        immutable size_t outLen = pool.slotOutLen[slot];
         mutexUnlock(pool.mtx);
 
         if (!fErr.ok)
@@ -1023,17 +1083,11 @@ Result!ZphDecodeResult zphDecodeToSinkMT(
             break;
         }
 
-        foreach (ch; chunks)
+        if (!discardOut && outLen > 0 && !sink(outBuf[0 .. outLen]))
         {
-            if (sink !is null && !sink(ch))
-            {
-                outErr = ErrorInfo(ErrorKind.io, "write failed");
-                break;
-            }
-        }
-        chunks = null;
-        if (!outErr.ok)
+            outErr = ErrorInfo(ErrorKind.io, "write failed");
             break;
+        }
 
         if (fProd > ulong.max - res.produced)
         {

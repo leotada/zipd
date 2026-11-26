@@ -368,7 +368,7 @@ private Result!CompressionStats encodeZphV2MultiFrameStream(
     ZphSidxEntry[] sidxEntries;
 
     size_t activeFrames = 1;
-    if (wantThreads > 1)
+    if (wantThreads > 1 && frameBytes < (64uL << 20))
     {
         activeFrames = frameBytes >= (32uL << 20) ? 2 : 4;
         if (activeFrames > wantThreads)
@@ -836,6 +836,8 @@ Result!CompressionStats testFile(string inputPath,
     auto src = readInput(inputPath);
     if (!src.ok)
         return failure!CompressionStats(src.error.kind, src.error.message);
+    if (isZphMagic(src.value))
+        return decodeTo(src.value, null, threads, maxMemory);
     return decodeTo(src.value, (scope const(ubyte)[]) => true,
         threads, maxMemory);
 }
