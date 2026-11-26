@@ -59,7 +59,8 @@ int runCompress(Options o) @safe
         safeFmt("zipd: compressing %s -> %s (mode=%s, level=%s, threads=%s, chunk=%s)",
             o.input, o.output,
             cast(int) o.settings.mode, o.settings.level,
-            effectiveThreads(o.settings.threads), o.settings.chunkSize);
+            effectiveThreads(o.settings.threads),
+            effectiveChunkSize(o.settings));
 
     const start = MonoTime.currTime;
     auto r = o.useStdout ? compressToStdout(o.input, o.settings)
@@ -81,8 +82,9 @@ int runDecompress(Options o) @safe
     if (!outputAllowed(o))
         return exitIo;
     const start = MonoTime.currTime;
-    auto r = o.useStdout ? decompressToStdout(o.input)
-        : decompressFile(o.input, o.output);
+    auto r = o.useStdout
+        ? decompressToStdout(o.input, o.settings.threads, o.settings.maxMemory)
+        : decompressFile(o.input, o.output, o.settings.threads, o.settings.maxMemory);
     if (!r.ok)
         return fail(r.error);
     if (!o.quiet && !o.useStdout)
@@ -97,7 +99,7 @@ int runDecompress(Options o) @safe
 
 int runTest(Options o) @safe
 {
-    auto r = testFile(o.input);
+    auto r = testFile(o.input, o.settings.threads, o.settings.maxMemory);
     if (!r.ok)
         return fail(r.error);
     if (!o.quiet)

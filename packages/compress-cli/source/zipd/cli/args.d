@@ -150,6 +150,17 @@ Result!Options parseArgs(scope string[] argv) @safe
                     o.settings.chunkSize = p.value;
                 }
                 break;
+            case "--max-memory":
+                if (++i >= argv.length)
+                    return failure!Options(ErrorKind.invalidArgs,
+                        "--max-memory requires an argument");
+                {
+                    auto p = parseSize(argv[i]);
+                    if (!p.ok)
+                        return failure!Options(p.error.kind, p.error.message);
+                    o.settings.maxMemory = p.value;
+                }
+                break;
             default:
                 if (a.length > 0 && a[0] == '-')
                     return failure!Options(ErrorKind.invalidArgs,
@@ -284,8 +295,11 @@ Usage:
 Options:
   --level N         Compression level 1..9 (default 6 gzip and zph, 3 zstd;
                     ignored with --store)
-  --threads N       Worker count 0..128, 0 = auto (default)
-  --chunk-size SIZE Independent block size, e.g. 256k, 1m, 4m
+  --threads N       Worker count for compress/decompress/test 0..128,
+                    0 = auto (default)
+  --chunk-size SIZE Independent block/frame size, e.g. 256k, 1m, 64m
+                    (0 = auto per codec: 1m gzip/zstd, 64m-128m zph)
+  --max-memory SIZE MT decompression memory budget, e.g. 512m, 2g (default 2g)
   --codec NAME      deflate (gzip, default), zstd, or zph (experimental
                     hybrid format, see ZPH_FORMAT.md); a .zst or .zph
                     output implies its codec
@@ -364,4 +378,17 @@ Options:
     auto r = parseArgs(["zipd", "decompress", "in.gz", "-o", "out"]);
     assert(r.ok);
     assert(r.value.command == Command.decompress);
+
+    r = parseArgs(["zipd", "decompress", "in.zph", "-o", "out",
+        "--threads", "4", "--max-memory", "512m"]);
+    assert(r.ok);
+    assert(r.value.settings.threads == 4);
+    assert(r.value.settings.maxMemory == 512 * 1024 * 1024);
+
+    r = parseArgs(["zipd", "test", "in.zph", "--threads", "4",
+        "--max-memory", "256m"]);
+    assert(r.ok);
+    assert(r.value.command == Command.test);
+    assert(r.value.settings.threads == 4);
+    assert(r.value.settings.maxMemory == 256 * 1024 * 1024);
 }
