@@ -10,6 +10,8 @@ import core.bitop : bsr;
 
 /// Frame magic: "ZPH" and 0xB1.
 static immutable ubyte[4] zphMagic = [0x5A, 0x50, 0x48, 0xB1];
+/// Skippable frame magic: "ZPH" and 0xB0.
+static immutable ubyte[4] zphSkipMagic = [0x5A, 0x50, 0x48, 0xB0];
 /// Format version written and accepted.
 enum ubyte zphVersion = 1;
 /// Frame flag: XXH64 of the content follows the last block.
@@ -79,7 +81,8 @@ uint zphContextIndex(uint context, size_t pos, uint prev, uint refByte)
 
 bool isZphMagic(scope const(ubyte)[] src) pure nothrow @nogc
 {
-    return src.length >= 4 && src[0 .. 4] == zphMagic[];
+    return src.length >= 4
+        && (src[0 .. 4] == zphMagic[] || src[0 .. 4] == zphSkipMagic[]);
 }
 
 // ------------------------------------------------------------------ //

@@ -12,6 +12,10 @@ import zipd.compressor.errors : Result, ErrorKind, ErrorInfo, noError,
 import zipd.compressor.xxhash : Xxh64;
 import zipd.compressor.zph_ans;
 import zipd.compressor.zph_format;
+import zipd.compressor.zph_table : load32LE;
+import zipd.compressor.zph_v2_dec : ZphV2DecState, ZphV2InspectResult,
+    ZphV2Window, zphV2DecodeFrame, zphV2InspectFrame;
+import zipd.compressor.zph_v2_format : zphV2MaxWindowLog, zphV2Version;
 import zipd.compressor.zstd_bitstream : ZstdBackBitReader;
 
 @safe:
@@ -120,10 +124,22 @@ private struct Window
     }
 }
 
+private ErrorInfo skipZphFrame(scope const(ubyte)[] src, ref size_t at)
+    pure nothrow @nogc
+{
+    if (src.length - at < 8)
+        return corrupt("truncated zph skippable frame");
+    const uint payloadSize = load32LE(src, at + 4);
+    if (payloadSize > src.length - (at + 8))
+        return corrupt("truncated zph skippable payload");
+    at += 8 + payloadSize;
+    return noError;
+}
+
 /// Decode every frame of `src` into `dst`. Fails with
 /// `ErrorKind.internal` if `dst` is too small.
 Result!ZphDecodeResult zphDecode(scope const(ubyte)[] src,
-    scope ubyte[] dst, uint maxWindowLog = zphMaxWindowLog) @safe
+    scope ubyte[] dst, uint maxWindowLog = zphV2MaxWindowLog) @safe
 {
     size_t at = 0;
     bool small = false;
@@ -145,21 +161,50 @@ Result!ZphDecodeResult zphDecode(scope const(ubyte)[] src,
 
 /// Decode every frame of `src`, passing the output to `sink` in order.
 Result!ZphDecodeResult zphDecodeToSink(scope const(ubyte)[] src,
-    scope ZphSink sink, uint maxWindowLog = zphMaxWindowLog) @safe
+    scope ZphSink sink, uint maxWindowLog = zphV2MaxWindowLog) @safe
 {
     if (src.length == 0)
         return failure!ZphDecodeResult(ErrorKind.corruptInput, "empty input");
     Window w;
     w.sink = sink;
-    auto t = new Tables;
+    Tables t = null;
+    ZphV2Window v2w;
+    ZphV2DecState* v2st = null;
     ZphDecodeResult res;
     size_t at = 0;
     while (at < src.length)
     {
-        ulong produced;
-        const e = decodeFrame(src, at, w, t, maxWindowLog, produced);
-        if (!e.ok)
-            return failure!ZphDecodeResult(e.kind, e.message);
+        if (src.length - at >= 4 && src[at .. at + 4] == zphSkipMagic[])
+        {
+            const skipErr = skipZphFrame(src, at);
+            if (!skipErr.ok)
+                return failure!ZphDecodeResult(skipErr.kind, skipErr.message);
+            continue;
+        }
+        ulong produced = 0;
+        if (src.length - at >= 5 && src[at .. at + 4] == zphMagic[]
+            && src[at + 4] == zphV2Version)
+        {
+            if (!w.flush())
+                return failure!ZphDecodeResult(ErrorKind.io, "write failed");
+            if (v2st is null)
+                v2st = new ZphV2DecState;
+            const e = zphV2DecodeFrame(src, at, v2w, *v2st, sink, maxWindowLog,
+                produced);
+            if (!e.ok)
+                return failure!ZphDecodeResult(e.kind, e.message);
+        }
+        else
+        {
+            if (t is null)
+                t = new Tables;
+            const e = decodeFrame(src, at, w, t, maxWindowLog, produced);
+            if (!e.ok)
+                return failure!ZphDecodeResult(e.kind, e.message);
+        }
+        if (produced > ulong.max - res.produced)
+            return failure!ZphDecodeResult(ErrorKind.corruptInput,
+                "zph total decoded size overflow");
         res.produced += produced;
         res.frames++;
     }
@@ -658,6 +703,34 @@ Result!ZphInfo zphInspect(scope const(ubyte)[] src) @safe
         return failure!ZphInfo(ErrorKind.corruptInput, "empty input");
     while (at < src.length)
     {
+        if (src.length - at >= 4 && src[at .. at + 4] == zphSkipMagic[])
+        {
+            const skipErr = skipZphFrame(src, at);
+            if (!skipErr.ok)
+                return failure!ZphInfo(skipErr.kind, skipErr.message);
+            continue;
+        }
+        if (src.length - at >= 5 && src[at .. at + 4] == zphMagic[]
+            && src[at + 4] == zphV2Version)
+        {
+            ZphV2InspectResult v2Info;
+            const e2 = zphV2InspectFrame(src, at, v2Info);
+            if (!e2.ok)
+                return failure!ZphInfo(e2.kind, e2.message);
+            info.frames++;
+            info.blocks += v2Info.blocks;
+            info.rawBlocks += v2Info.rawBlocks;
+            info.rleBlocks += v2Info.rleBlocks;
+            if (v2Info.hasChecksum)
+                info.checksums++;
+            if (v2Info.windowLog > info.maxWindowLog)
+                info.maxWindowLog = v2Info.windowLog;
+            if (v2Info.contentSize > ulong.max - info.contentSize)
+                return failure!ZphInfo(ErrorKind.corruptInput,
+                    "zph inspect contentSize overflow");
+            info.contentSize += v2Info.contentSize;
+            continue;
+        }
         FrameHeader h;
         const e = parseHeader(src, at, zphMaxWindowLog, h);
         if (!e.ok)
