@@ -26,16 +26,65 @@ this with a `grep` check.
 - **Phase 4 & ZSTD — full RFC 8878 codec & high-performance polish**: **complete**.
   - Decoder: compressed/raw/RLE blocks, FSE state machines, 1/4-stream Huffman
     literals, repeat offset history, sequence execution.
-  - Encoder: LZ77 matcher with 3-repeat offset history, predefined/dynamic FSE,
-    Huffman bitstream emission, multi-threaded frame concatenation.
+  - Encoder: LZ77 matcher with 3-repeat offset history, predefined, RLE, dynamic
+    and repeated FSE tables, Huffman and treeless literals, adaptive block
+    splitting, multi-threaded frame concatenation.
   - High-performance tuning with zero-allocation worker loops, branchless sequence
     code tables, batch bit flushing, and custom GC integration ([`symgc`](https://github.com/leotada/symgc)).
   - Supports `--codec zstd`, `.zst` auto-detection, `--level 1..9`, `--threads N`,
     and full bidirectional interoperability with stock `zstd` / `unzstd`.
 
+## Zstandard baseline
+
+The ZSTD codec is **not a port of any libzstd release**. It was written in D
+from **RFC 8878** (see `ZSTD_IMPLEMENTATION_PLAN.md`), so no libzstd version
+number applies to the code itself.
+
+| Item | Baseline |
+| :--- | :--- |
+| Specification | RFC 8878 |
+| Equivalent upstream format document | `zstd_compression_format.md` **0.3.7** (2020-12-09), which upstream lists as "matching RFC8878" |
+| libzstd releases that shipped 0.3.7 | **v1.4.7** through **v1.5.4** |
+| Logic modelled on the reference implementation | FSE accuracy-log heuristic, FSE compression-table construction, padded reads at the end of FSE-coded Huffman weights |
+| Interop suite last run against | `zstd` **1.5.7** (2026-11-25) |
+| Newest upstream release reviewed | **v1.6.0** (format document 0.4.5, reviewed 2026-11-25) |
+
+Dictionaries, legacy formats (v0.x), magicless frames, long-distance matching
+and the streaming, sequence-producer and superblock APIs are not implemented,
+so upstream fixes in those areas do not apply.
+
+### Conformance with format document 0.4.5
+
+All 4 valid v1.6.0 golden files decode and all 3 invalid ones are rejected.
+The decoder enforces the rules that were clarified after RFC 8878:
+
+- No bytes may follow a sequences section with zero sequences.
+- A block regenerates at most `min(Window_Size, 128 KiB)` bytes.
+- A Huffman tree needs at least two symbols of weight 1.
+- 4-stream literals regenerate at least 6 bytes.
+
+The decoder is stricter than libzstd 1.5.7 on some malformed inputs
+(entropy streams that are over-read or left partly unread). In differential
+fuzzing it accepted no input that libzstd rejected.
+
+### Ideas adopted from newer zstd releases
+
+| Change | Upstream origin |
+| :--- | :--- |
+| Output is never written through a symbolic link | v1.6.0 (#4906) |
+| Blocks end early where the statistics of the data change | v1.5.7 block pre-splitter (own heuristic) |
+| A frame of several blocks never starts with an RLE block | Decompressor errata for zstd 1.4.3 and older |
+
+`Repeat_Mode` FSE tables and treeless literals are part of RFC 8878 itself and
+are now emitted too. The SIMD row match finder was not adopted: SIMD is a
+non-goal of this project.
+
 ## Benchmarks: zipd vs Native C Tools (zstd, gzip, pigz)
 
 Benchmark script: `tools/compare-benchmark.sh` (128 MB deterministic corpus, AMD Ryzen 7 5700X 8-Core / 16 Threads, Linux 6.17).
+
+These tables predate the decoder, block-splitting and window changes described
+above and have not been re-measured.
 
 ### 1. Multi-Threaded Compression (`-T auto` / `-T0`)
 
@@ -185,14 +234,21 @@ zipd info       <input>
 | Option              | Meaning                                                            |
 | ------------------- | ------------------------------------------------------------------ |
 | `--level N`         | Compression level `1..9` (default `6`). Ignored in `--store` mode. |
-| `--threads N`       | Worker count; `0` = auto. Reserved for Phase 3.                    |
-| `--chunk-size SIZE` | Independent block size, e.g. `256k`, `1m`, `4m`.                   |
-| `--store`           | Emit uncompressed DEFLATE blocks (no LZ77, no Huffman).            |
+| `--threads N`       | Worker count `0..128`; `0` = auto (default).                       |
+| `--chunk-size SIZE` | Independent block size, e.g. `256k`, `1MiB`; at most 1 GiB.        |
+| `--store`           | Store without compressing.                                         |
 | `--stdout`          | Write to stdout (mutually exclusive with `-o`).                    |
 | `--force`           | Overwrite output if it already exists.                             |
 | `--name`            | Store original file name in the gzip `FNAME` field.                |
 | `--quiet`           | Only print errors.                                                 |
 | `--verbose`         | Print settings and timing.                                         |
+
+ZSTD levels 1 to 7 use a window of up to 1 MiB, and levels 8 and 9 up to 4 MiB.
+With several threads each chunk is an independent frame, so a window larger than
+`--chunk-size` has no effect: use `--threads 1` or a larger chunk size to benefit
+from levels 8 and 9 on repetitive data.
+
+With one thread, input above 256 MiB becomes several frames or members.
 
 ### Examples
 
@@ -247,8 +303,12 @@ zipd compress notes.txt --stdout > notes.txt.gz
 
 ## Output guarantees
 
-- Atomic writes: output is staged in `<output>.tmp` and renamed on
-  success; partial files are removed on failure.
+- Atomic writes: output is staged in an exclusively created
+  `<output>.<random>.tmp` and renamed on success; it is removed on failure.
+  Symbolic links are replaced, never followed. Devices and pipes, and
+  `--stdout`, are written directly, so a failure may leave partial output there.
+- Unbounded output: decompression memory depends on the compressed input and
+  the window size, not on the decompressed size.
 - gzip-compatible: every member carries a valid CRC32 and ISIZE.
 - Deterministic by default: no `MTIME`, no `FNAME`, no `OS` byte
   surprises unless `--name` is set.
@@ -258,7 +318,7 @@ zipd compress notes.txt --stdout > notes.txt.gz
 - All public APIs and the CLI are `@safe nothrow @nogc`-friendly where
   feasible and use `Result!T` instead of exceptions.
 - The single `@trusted` module wraps `std.stdio.File` reads/writes,
-  rename, and stdout/stderr line writes — and nothing else.
+  rename, stdout/stderr writes, threading primitives and GC statistics.
 - DIP1000 (`-preview=dip1000`) is enabled workspace-wide; borrowed
   buffers (`BitWriter`, `BitReader`) are `scope`-tracked.
 

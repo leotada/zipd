@@ -12,6 +12,12 @@ and zero `@trusted` code outside the single audited I/O and threading shim
 
 ---
 
+> **Status (2026-11-25):** implemented. This is the original plan, kept for
+> reference. The encoder also emits `Repeat_Mode` tables and treeless literals,
+> splits blocks adaptively and uses windows of up to 4 MiB at levels 8 and 9; the
+> decoder streams through a sliding window and follows format document 0.4.5.
+> See "Zstandard baseline" in `README.md`.
+
 ## 1. Goals and Non-Goals
 
 ### 1.1 Goals
