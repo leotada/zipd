@@ -110,7 +110,8 @@ Levels 1-3 use a hash chain (greedy and lazy), 4-9 the optimal parser;
 ### Results
 
 One thread, `tools/zph-benchmark.sh` on 40 MB of source code, binaries and
-logs and 15 MB of mixed data (AMD Ryzen 7 5700X). Compressed bytes:
+logs and 15 MB of mixed data (AMD Ryzen 7 5700X; zipd built with DMD 2.114.0,
+`-O -release -inline`; LDC has not been measured). Compressed bytes:
 
 | Input | zph -6 | zph -9 | zipd zstd -9 | zstd -19 | xz -6 | xz -9 |
 |---|---:|---:|---:|---:|---:|---:|
