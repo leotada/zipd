@@ -28,7 +28,8 @@ this with a `grep` check.
     literals, repeat offset history, sequence execution.
   - Encoder: LZ77 matcher with 3-repeat offset history, predefined, RLE, dynamic
     and repeated FSE tables, Huffman and treeless literals, adaptive block
-    splitting, multi-threaded frame concatenation.
+    splitting, zstd's level parameters and row-based match finder,
+    multi-threaded frame concatenation.
   - High-performance tuning with zero-allocation worker loops, branchless sequence
     code tables, batch bit flushing, and custom GC integration ([`symgc`](https://github.com/leotada/symgc)).
   - Supports `--codec zstd`, `.zst` auto-detection, `--level 1..9`, `--threads N`,
@@ -74,10 +75,12 @@ fuzzing it accepted no input that libzstd rejected.
 | Output is never written through a symbolic link | v1.6.0 (#4906) |
 | Blocks end early where the statistics of the data change | v1.5.7 block pre-splitter (own heuristic) |
 | A frame of several blocks never starts with an RLE block | Decompressor errata for zstd 1.4.3 and older |
+| Parameters per level and input size | `lib/compress/clevels.h` and `ZSTD_adjustCParams` (v1.6.0) |
+| Row-based match finder for levels 5 to 9 | `zstd_lazy.c`, portable SWAR path (no SIMD) |
 
 `Repeat_Mode` FSE tables and treeless literals are part of RFC 8878 itself and
-are now emitted too. The SIMD row match finder was not adopted: SIMD is a
-non-goal of this project.
+are now emitted too. zstd's `fast`, `dfast` and binary-tree finders are not
+ported: levels that use them run zipd's hash chain with the same table sizes.
 
 ## Benchmarks: zipd vs Native C Tools (zstd, gzip, pigz)
 
@@ -243,10 +246,12 @@ zipd info       <input>
 | `--quiet`           | Only print errors.                                                 |
 | `--verbose`         | Print settings and timing.                                         |
 
-ZSTD levels 1 to 7 use a window of up to 1 MiB, and levels 8 and 9 up to 4 MiB.
-With several threads each chunk is an independent frame, so a window larger than
-`--chunk-size` has no effect: use `--threads 1` or a larger chunk size to benefit
-from levels 8 and 9 on repetitive data.
+ZSTD levels take their window, hash and search sizes from zstd's own table, so
+they never depend on the machine. For inputs above 256 KiB the window is 512 KiB
+at level 1, 1 MiB at level 2, 2 MiB at levels 3 to 8 and 4 MiB at level 9;
+smaller inputs use smaller tables. With several threads each chunk is an
+independent frame, so the window never exceeds `--chunk-size`: use `--threads 1`
+or a larger chunk size to benefit from long-distance matches.
 
 With one thread, input above 256 MiB becomes several frames or members.
 

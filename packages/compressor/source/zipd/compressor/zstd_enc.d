@@ -424,6 +424,7 @@ struct ZstdEncContext
     private HuffmanEncTable savedTree;
     private uint[] headBuf;
     private uint[] chainBuf;
+    private ubyte[] tagBuf;
 }
 
 /// Write the sequences section. Returns bytes written or 0 on failure.
@@ -644,14 +645,8 @@ Result!size_t zstdEncodeFrameWithContext(ref ZstdEncContext ctx,
         return failure!size_t(ErrorKind.unsupported,
             "input too large for a single zstd frame");
 
-    uint windowLog = 10;
-    if (input.length > 1)
-        windowLog = cast(uint) bsr(input.length - 1) + 1;
-    if (windowLog < 10)
-        windowLog = 10;
-    const maxWindowLog = levelParams(level).windowLog;
-    if (windowLog > maxWindowLog)
-        windowLog = maxWindowLog;
+    const params = levelParams(level, input.length);
+    const windowLog = params.windowLog;
 
     ZstdFrameHeader h;
     h.windowSize = 1UL << windowLog;
@@ -669,7 +664,8 @@ Result!size_t zstdEncodeFrameWithContext(ref ZstdEncContext ctx,
     if (!storeOnly && input.length >= 16)
     {
         ctx.ws.allocate();
-        matcher.initWithBuffers(input, windowLog, level, ctx.headBuf, ctx.chainBuf);
+        matcher.initWithBuffers(input, params, ctx.headBuf, ctx.chainBuf,
+            ctx.tagBuf);
     }
 
     size_t pos = 0;
