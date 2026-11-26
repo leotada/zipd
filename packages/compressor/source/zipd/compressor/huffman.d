@@ -7,7 +7,7 @@
  * the classic puff-style decoder: simple, allocation-free per decode,
  * and easy to audit for safety.
  *
- * No `@trusted` is used; the code is fully `@safe pure nothrow @nogc`.
+ * The code is fully `@safe pure nothrow @nogc`.
  */
 module zipd.compressor.huffman;
 

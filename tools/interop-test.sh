@@ -201,13 +201,67 @@ if command -v zstd >/dev/null 2>&1; then
         || { echo "FAIL: zstd --threads=auto mismatch" >&2; exit 1; }
     echo "ok: zstd --threads=auto"
 
-    # Corruption must be rejected.
+    # Every level must decode with stock zstd, on data whose statistics
+    # change (block splitting, repeated tables, treeless literals).
+    { cat tools/*.sh README.md; head -c 100000 /dev/urandom; head -c 400000 "$ZIPD"; \
+      head -c 300000 /dev/zero; cat README.md; } > "$TMP/zmix.in"
+    for lvl in 1 2 3 4 5 6 7 8 9; do
+        "$ZIPD" compress "$TMP/zmix.in" -o "$TMP/zmix.zst" --force \
+            --threads 1 --level "$lvl" --quiet
+        zstd -q -d -c "$TMP/zmix.zst" | cmp -s - "$TMP/zmix.in" \
+            || { echo "FAIL: level $lvl zipd->zstd mismatch" >&2; exit 1; }
+        "$ZIPD" decompress "$TMP/zmix.zst" --stdout | cmp -s - "$TMP/zmix.in" \
+            || { echo "FAIL: level $lvl zipd->zipd mismatch" >&2; exit 1; }
+    done
+    echo "ok: zstd levels 1..9"
+
+    # Output larger than 1 GiB must decode.
+    head -c 1100000000 /dev/zero | zstd -q -c > "$TMP/zhuge.zst"
+    "$ZIPD" test "$TMP/zhuge.zst" --quiet \
+        || { echo "FAIL: zstd output above 1 GiB" >&2; exit 1; }
+    head -c 1100000000 /dev/zero | gzip -1 > "$TMP/huge.gz"
+    "$ZIPD" test "$TMP/huge.gz" --quiet \
+        || { echo "FAIL: gzip output above 1 GiB" >&2; exit 1; }
+    echo "ok: output above 1 GiB"
+
+    # Frame starting with a skippable frame.
+    { printf '\x50\x2a\x4d\x18\x02\x00\x00\x00ab'; zstd -q -c "$TMP/zf1"; } > "$TMP/zskip.zst"
+    "$ZIPD" info "$TMP/zskip.zst" > /dev/null \
+        || { echo "FAIL: info on a leading skippable frame" >&2; exit 1; }
+    echo "ok: zstd info"
+
+    # Corruption must be rejected, without leaving files behind.
     zstd -q -c "$TMP/z-text.in" > "$TMP/zbad.zst"
     printf '\xff' | dd of="$TMP/zbad.zst" bs=1 seek=100 conv=notrunc status=none
     if "$ZIPD" decompress "$TMP/zbad.zst" -o "$TMP/zbad.out" --quiet 2>/dev/null; then
         echo "FAIL: corrupt zstd stream was accepted" >&2; exit 1
     fi
+    if compgen -G "$TMP/zbad.out*" > /dev/null; then
+        echo "FAIL: failed decompression left files behind" >&2; exit 1
+    fi
     echo "ok: zstd corruption rejected"
 fi
+
+# Single-threaded input above the segment size becomes several members.
+head -c 300000000 /dev/zero > "$TMP/seg"
+"$ZIPD" compress "$TMP/seg" -o "$TMP/seg.gz" --threads 1 --level 1 --quiet
+gunzip -c "$TMP/seg.gz" | cmp -s - "$TMP/seg" \
+    || { echo "FAIL: segmented gzip mismatch" >&2; exit 1; }
+"$ZIPD" test "$TMP/seg.gz" --quiet
+rm -f "$TMP/seg" "$TMP/seg.gz"
+echo "ok: segmented gzip"
+
+# The output never goes through a symbolic link.
+echo "keep me" > "$TMP/victim"
+ln -s "$TMP/victim" "$TMP/link.gz"
+ln -s "$TMP/victim" "$TMP/link.gz.tmp"
+"$ZIPD" compress "$TMP/m1" -o "$TMP/link.gz" --force --quiet
+[[ "$(cat "$TMP/victim")" == "keep me" ]] \
+    || { echo "FAIL: wrote through a symbolic link" >&2; exit 1; }
+ln -s "$TMP/nowhere" "$TMP/dangling.gz"
+if "$ZIPD" compress "$TMP/m1" -o "$TMP/dangling.gz" --quiet 2>/dev/null; then
+    echo "FAIL: replaced a dangling link without --force" >&2; exit 1
+fi
+echo "ok: symbolic links"
 
 echo "all interop tests passed"

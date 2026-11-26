@@ -10,12 +10,24 @@ services:
         set -eu
         apt-get update -qq && apt-get install -y -qq gzip zstd >/dev/null
         echo '== safety grep =='
-        ! grep -RnE '\b@system\b'  packages/compressor packages/compress-cli
-        ! grep -RnE '\b@trusted\b' packages/compressor packages/compress-cli \
-          | grep -v 'compressor/unsafe.d'
+        # `! cmd` never trips `set -e`, so fail explicitly.
+        if grep -RnE --include='*.d' '@system\b' packages/*/source \
+            | grep -vE ':\s*(//|/?\*)' | grep -v 'compressor/unsafe.d'; then
+            echo 'unexpected @system' >&2; exit 1
+        fi
+        if grep -RnE --include='*.d' '@trusted\b' packages/*/source \
+            | grep -v 'compressor/unsafe.d'; then
+            echo 'unexpected @trusted' >&2; exit 1
+        fi
         echo '== unit tests =='
         dub test  :compressor   --root=/workspace --config=unittest
         echo '== build CLI =='
-        dub build :compress-cli --root=/workspace --build=release
+        # The symgc dependency is a path on the developer's machine, so
+        # build a copy that uses the default collector.
+        rm -rf /tmp/zipd-ci && mkdir /tmp/zipd-ci
+        cp -r dub.sdl packages /tmp/zipd-ci/
+        sed -i '/symgc/d' /tmp/zipd-ci/packages/compress-cli/dub.sdl
+        rm -f /tmp/zipd-ci/packages/compress-cli/dub.selections.json
+        dub build :compress-cli --root=/tmp/zipd-ci --build=release
         echo '== gzip interop =='
-        bash tools/interop-test.sh
+        ZIPD=/tmp/zipd-ci/packages/compress-cli/zipd bash tools/interop-test.sh

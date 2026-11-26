@@ -2,12 +2,12 @@
  * LZ77 hash-chain match finder for DEFLATE encoding.
  *
  * Operates on a single contiguous input slice (the entire input being
- * encoded, up to the 1 GiB soft cap). The hash table and chain links
+ * encoded; positions are 32-bit, so callers keep it below 4 GiB). The hash table and chain links
  * are sized for a 32 KiB window per RFC 1951; chain depth is capped to
  * keep encode time predictable.
  *
  * Pure `@safe` and `@nogc` apart from the tables (which are heap
- * arrays allocated once at construction). No `@trusted`.
+ * arrays allocated once at construction).
  */
 module zipd.compressor.lz77;
 
