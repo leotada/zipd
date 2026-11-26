@@ -16,7 +16,7 @@
  *     single thread temporarily owns by virtue of slot state (see
  *     `SlotState` below).
  *   - The thread/sync primitives are accessed through the audited
- *     `unsafe.d` shim. This module itself does not use `@trusted`.
+ *     `unsafe.d` shim.
  */
 module zipd.compressor.scheduler;
 
@@ -29,7 +29,7 @@ import core.sync.condition : Condition;
 import zipd.compressor.errors : Result, ErrorKind, ErrorInfo,
     success, failure, noError;
 import zipd.compressor.settings : CompressionSettings, CompressionStats,
-    CompressMode, ContainerKind;
+    CompressMode, ContainerKind, maxThreads;
 import zipd.compressor.zstd_enc : ZstdEncContext, zstdEncodeFrameWithContext, zstdEncodeBound;
 import zipd.compressor.checksum : Crc32;
 import zipd.compressor.deflate_enc : storeEncode, storeEncodeBound;
@@ -94,12 +94,12 @@ private final class Pool
     }
 }
 
-/// Effective worker count for `settings.threads` (0 = auto).
+/// Effective worker count for `settings.threads` (0 = auto), capped at
+/// `maxThreads`.
 size_t effectiveThreads(uint requested) @safe nothrow
 {
-    if (requested == 0)
-        return cpuCount();
-    return cast(size_t) requested;
+    const n = requested == 0 ? cpuCount() : cast(size_t) requested;
+    return n > maxThreads ? maxThreads : n;
 }
 
 /// Compress `inFile` to `outFile` using `effectiveThreads(settings.threads)`
@@ -125,9 +125,7 @@ Result!CompressionStats compressMultiMember(ref File inFile,
     scope pool = new Pool(inFlight, settings.container, settings.mode, settings.level);
 
     // Spawn workers.
-    Thread[128] threadsBuf;
-    if (workerCount > threadsBuf.length)
-        throw new Exception("Too many threads!");
+    Thread[maxThreads] threadsBuf;
     scope threads = threadsBuf[0 .. workerCount];
     foreach (i; 0 .. workerCount)
         threads[i] = spawnThread(() @safe nothrow { workerLoop(pool); });

@@ -5,10 +5,10 @@ module zipd.compressor.settings;
 
 @safe:
 
-/// Compression algorithm selector. Only `deflate` is implemented in v1.
+/// Compression algorithm selector.
 enum CodecId : ubyte
 {
-    /// DEFLATE (RFC 1951). Phase 1 supports `store` only (BTYPE=00).
+    /// DEFLATE (RFC 1951).
     deflate = 1,
     /// Reserved for the optional Phase 5 codec.
     lzma2   = 2,
@@ -19,7 +19,7 @@ enum CodecId : ubyte
 /// Output framing for a compressed stream.
 enum ContainerKind : ubyte
 {
-    /// gzip (RFC 1952). Default and only container in v1.
+    /// gzip (RFC 1952). Default.
     gzip       = 1,
     /// Raw DEFLATE bitstream, no framing. Reserved.
     rawDeflate = 2,
@@ -29,15 +29,20 @@ enum ContainerKind : ubyte
     zstd       = 4,
 }
 
-/// Compression mode. Phase 1 ships only `store`; Phase 2 adds the real
-/// DEFLATE engine.
+/// Compression mode.
 enum CompressMode : ubyte
 {
     /// Emit BTYPE=00 (uncompressed) DEFLATE blocks. Always available.
     store   = 0,
-    /// Real DEFLATE compression at the configured level. Phase 2.
+    /// Real DEFLATE compression at the configured level.
     deflate = 1,
 }
+
+/// Most worker threads a compression may use.
+enum uint maxThreads = 128;
+
+/// Largest independent block (gzip member or ZSTD frame).
+enum size_t maxChunkSize = 1024 * 1024 * 1024;
 
 /// Library-wide compression settings.
 ///
@@ -47,12 +52,12 @@ struct CompressionSettings
 {
     CodecId       codec       = CodecId.deflate;
     ContainerKind container   = ContainerKind.gzip;
-    CompressMode  mode        = CompressMode.deflate; // Phase 2 default
+    CompressMode  mode        = CompressMode.deflate;
     /// gzip-style level, 1..9. Ignored when `mode == store`.
     uint          level       = 6;
-    /// 0 means "auto" (logical CPU count). Phase 3 wires this in.
+    /// 0 means "auto" (logical CPU count).
     uint          threads     = 0;
-    /// Independent block size for multicore mode. Phase 3 honors this.
+    /// Independent block size for multicore mode.
     size_t        chunkSize   = 1 * 1024 * 1024;
     /// When true, the gzip FNAME field carries the original file name.
     bool          storeName   = false;
@@ -84,6 +89,12 @@ Result!CompressionSettings normalize(CompressionSettings s) pure nothrow @nogc @
     if (s.chunkSize == 0)
         return failure!CompressionSettings(ErrorKind.invalidArgs,
             "chunk-size must be > 0");
+    if (s.chunkSize > maxChunkSize)
+        return failure!CompressionSettings(ErrorKind.invalidArgs,
+            "chunk-size must be at most 1 GiB");
+    if (s.threads > maxThreads)
+        return failure!CompressionSettings(ErrorKind.invalidArgs,
+            "threads must be at most 128");
     // gzip stored-block payloads are <= 65535 bytes, but our chunkSize
     // governs the worker block size, not the deflate sub-block size.
     return success(s);
@@ -100,5 +111,11 @@ Result!CompressionSettings normalize(CompressionSettings s) pure nothrow @nogc @
 
     bad = CompressionSettings.init;
     bad.chunkSize = 0;
+    assert(!normalize(bad).ok);
+    bad.chunkSize = maxChunkSize + 1;
+    assert(!normalize(bad).ok);
+
+    bad = CompressionSettings.init;
+    bad.threads = maxThreads + 1;
     assert(!normalize(bad).ok);
 }

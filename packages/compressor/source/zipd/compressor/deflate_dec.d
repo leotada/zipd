@@ -6,19 +6,18 @@
  *   BTYPE=01  fixed Huffman
  *   BTYPE=10  dynamic Huffman
  *
- * The decoder is bit-buffered LSB-first via `BitReader`, and writes
- * the inflated stream into a caller-provided slice. If the slice
- * fills before the BFINAL block ends, decoding fails with
- * `ErrorKind.internal` (caller must retry with a larger buffer).
+ * The decoder is bit-buffered LSB-first via `BitReader`.
+ * `deflateDecode` writes the inflated stream into a caller-provided
+ * slice; if the slice fills before the BFINAL block ends, decoding
+ * fails with `ErrorKind.internal` (caller must retry with a larger
+ * buffer). `deflateDecodeToSink` hands the output to a delegate and
+ * keeps only the 32 KiB window, so the output size is unbounded.
  *
- * The compressor module body itself is `@safe`. The fixed-Huffman
- * tables are built once at module init; the initializer is the only
- * `@trusted` point in this file (it writes module-private storage
- * before any decode runs).
+ * The fixed-Huffman tables are built at compile time.
  */
 module zipd.compressor.deflate_dec;
 
-import zipd.compressor.errors : Result, ErrorKind, success, failure;
+import zipd.compressor.errors : Result, ErrorKind, ErrorInfo, success, failure;
 import zipd.compressor.bitreader : BitReader;
 import zipd.compressor.huffman :
     HuffmanDecoder, buildHuffman, decodeError, maxCodeBits;
@@ -31,8 +30,77 @@ struct DeflateDecoded
 {
     /// Bytes consumed from the input slice.
     size_t consumed;
-    /// Bytes produced into the output slice.
-    size_t produced;
+    /// Bytes produced.
+    ulong produced;
+}
+
+/// Receives decoded bytes; returns false to abort with an I/O error.
+alias DeflateSink = bool delegate(scope const(ubyte)[]) @safe;
+
+/// Farthest distance a DEFLATE match may reach back.
+private enum size_t deflateWindow = 32 * 1024;
+
+/// Output over a caller-provided slice.
+private struct SliceOut
+{
+    ubyte[] buf;
+    size_t pos;
+
+    enum ErrorInfo fullError = ErrorInfo(ErrorKind.internal,
+        "decode output buffer overflow");
+
+    /// True if `n` more bytes fit at `pos`.
+    bool prepare(size_t n) const pure nothrow @nogc scope
+    {
+        return buf.length - pos >= n;
+    }
+
+    ulong total() const pure nothrow @nogc scope
+    {
+        return pos;
+    }
+}
+
+/// Output that keeps the last 32 KiB and flushes the rest to a sink.
+private struct WindowOut
+{
+    ubyte[] buf;
+    size_t pos;
+    private size_t flushed;
+    private ulong done;
+    private DeflateSink sink;
+
+    enum ErrorInfo fullError = ErrorInfo(ErrorKind.io, "write failed");
+
+    bool flush() scope
+    {
+        const ok = pos == flushed || sink(buf[flushed .. pos]);
+        done += pos - flushed;
+        flushed = pos;
+        return ok;
+    }
+
+    /// Make room for `n` (at most 64 KiB) more bytes.
+    bool prepare(size_t n) scope
+    {
+        if (buf.length - pos >= n)
+            return true;
+        if (!flush())
+            return false;
+        // The buffer is much larger than twice the window, so the two
+        // slices never overlap.
+        if (pos > deflateWindow)
+        {
+            buf[0 .. deflateWindow] = buf[pos - deflateWindow .. pos];
+            pos = flushed = deflateWindow;
+        }
+        return buf.length - pos >= n;
+    }
+
+    ulong total() const pure nothrow @nogc scope
+    {
+        return done + (pos - flushed);
+    }
 }
 
 /// Decode a complete DEFLATE bitstream from `input` into `output`.
@@ -41,8 +109,29 @@ struct DeflateDecoded
 Result!DeflateDecoded deflateDecode(scope const(ubyte)[] input,
                                     scope ubyte[] output) nothrow @safe
 {
+    scope SliceOut o;
+    o.buf = output;
+    return decodeStream(input, o);
+}
+
+/// Decode a complete DEFLATE bitstream from `input`, passing the output
+/// to `sink` in order.
+Result!DeflateDecoded deflateDecodeToSink(scope const(ubyte)[] input,
+                                          scope DeflateSink sink) @safe
+{
+    scope WindowOut o;
+    o.buf = new ubyte[256 * 1024];
+    o.sink = sink;
+    auto r = decodeStream(input, o);
+    if (r.ok && !o.flush())
+        return failure!DeflateDecoded(ErrorKind.io, "write failed");
+    return r;
+}
+
+private Result!DeflateDecoded decodeStream(Out)(scope const(ubyte)[] input,
+    ref scope Out o)
+{
     auto br = BitReader(input);
-    size_t outPos = 0;
 
     while (true)
     {
@@ -55,21 +144,21 @@ Result!DeflateDecoded deflateDecode(scope const(ubyte)[] input,
 
         if (btype == 0b00)
         {
-            auto r = decodeStored(br, output, outPos);
+            auto r = decodeStored(br, o);
             if (!r.ok)
                 return failure!DeflateDecoded(r.error.kind, r.error.message);
         }
         else if (btype == 0b01)
         {
             auto fix = fixedTables();
-            auto r = decodeHuffman(br, output, outPos,
+            auto r = decodeHuffman(br, o,
                 fix.litlen, fix.dist);
             if (!r.ok)
                 return failure!DeflateDecoded(r.error.kind, r.error.message);
         }
         else if (btype == 0b10)
         {
-            auto r = decodeDynamic(br, output, outPos);
+            auto r = decodeDynamic(br, o);
             if (!r.ok)
                 return failure!DeflateDecoded(r.error.kind, r.error.message);
         }
@@ -83,7 +172,7 @@ Result!DeflateDecoded deflateDecode(scope const(ubyte)[] input,
             break;
     }
 
-    return success(DeflateDecoded(br.bytesConsumed, outPos));
+    return success(DeflateDecoded(br.bytesConsumed, o.total));
 }
 
 // ---------------------------------------------------------------- //
@@ -91,9 +180,8 @@ Result!DeflateDecoded deflateDecode(scope const(ubyte)[] input,
 
 private struct Unit { }
 
-private Result!Unit decodeStored(scope ref BitReader br,
-                                 scope ubyte[] output, ref size_t outPos)
-    pure nothrow @nogc @safe
+private Result!Unit decodeStored(Out)(scope ref BitReader br,
+                                      ref scope Out o)
 {
     br.alignToByte();
     ubyte[4] hdr;
@@ -105,21 +193,19 @@ private Result!Unit decodeStored(scope ref BitReader br,
     if ((len ^ nlen) != 0xFFFF)
         return failure!Unit(ErrorKind.corruptInput,
             "stored block LEN/NLEN mismatch");
-    if (outPos + len > output.length)
-        return failure!Unit(ErrorKind.internal,
-            "decode output buffer overflow");
-    if (!br.readBytes(output[outPos .. outPos + len]))
+    if (!o.prepare(len))
+        return failure!Unit(Out.fullError.kind, Out.fullError.message);
+    if (!br.readBytes(o.buf[o.pos .. o.pos + len]))
         return failure!Unit(ErrorKind.corruptInput,
             "stored block payload truncated");
-    outPos += len;
+    o.pos += len;
     return success(Unit.init);
 }
 
-private Result!Unit decodeHuffman(scope ref BitReader br,
-                                  scope ubyte[] output, ref size_t outPos,
-                                  scope ref const HuffmanDecoder litlen,
-                                  scope ref const HuffmanDecoder dist)
-    pure nothrow @nogc @safe
+private Result!Unit decodeHuffman(Out)(scope ref BitReader br,
+                                       ref scope Out o,
+                                       scope ref const HuffmanDecoder litlen,
+                                       scope ref const HuffmanDecoder dist)
 {
     while (true)
     {
@@ -129,10 +215,9 @@ private Result!Unit decodeHuffman(scope ref BitReader br,
                 "litlen decode failed");
         if (sym < 256)
         {
-            if (outPos >= output.length)
-                return failure!Unit(ErrorKind.internal,
-                    "decode output buffer overflow");
-            output[outPos++] = cast(ubyte) sym;
+            if (!o.prepare(1))
+                return failure!Unit(Out.fullError.kind, Out.fullError.message);
+            o.buf[o.pos++] = cast(ubyte) sym;
             continue;
         }
         if (sym == endOfBlock)
@@ -160,33 +245,31 @@ private Result!Unit decodeHuffman(scope ref BitReader br,
                 "distance extra bits truncated");
         const uint matchDist = distanceBase[dsym] + dExtra;
 
-        if (matchDist == 0 || matchDist > outPos)
+        if (matchDist == 0 || matchDist > o.pos)
             return failure!Unit(ErrorKind.corruptInput,
                 "distance points before output start");
-        if (outPos + matchLen > output.length)
-            return failure!Unit(ErrorKind.internal,
-                "decode output buffer overflow");
+        if (!o.prepare(matchLen))
+            return failure!Unit(Out.fullError.kind, Out.fullError.message);
 
         // LZ77 copy with possible overlap. If length > distance, copy
         // byte-by-byte so the source slides as we write.
-        const size_t srcStart = outPos - matchDist;
+        const size_t srcStart = o.pos - matchDist;
         if (matchLen <= matchDist)
         {
-            output[outPos .. outPos + matchLen]
-                = output[srcStart .. srcStart + matchLen];
+            o.buf[o.pos .. o.pos + matchLen]
+                = o.buf[srcStart .. srcStart + matchLen];
         }
         else
         {
             foreach (i; 0 .. matchLen)
-                output[outPos + i] = output[srcStart + i];
+                o.buf[o.pos + i] = o.buf[srcStart + i];
         }
-        outPos += matchLen;
+        o.pos += matchLen;
     }
 }
 
-private Result!Unit decodeDynamic(scope ref BitReader br,
-                                  scope ubyte[] output, ref size_t outPos)
-    pure nothrow @nogc @safe
+private Result!Unit decodeDynamic(Out)(scope ref BitReader br,
+                                       ref scope Out o)
 {
     uint hlit, hdist, hclen;
     if (!br.readBits(5, hlit) || !br.readBits(5, hdist)
@@ -288,7 +371,7 @@ private Result!Unit decodeDynamic(scope ref BitReader br,
     if (!distBuild.ok)
         return failure!Unit(distBuild.error.kind, distBuild.error.message);
 
-    return decodeHuffman(br, output, outPos, litBuild.value, distBuild.value);
+    return decodeHuffman(br, o, litBuild.value, distBuild.value);
 }
 
 // ---------------------------------------------------------------- //
@@ -355,4 +438,34 @@ private FixedTables fixedTables() pure nothrow @nogc @safe
     auto r = deflateDecode(block, outBuf[]);
     assert(r.ok);
     assert(r.value.produced == 0);
+}
+
+@safe unittest
+{
+    // The sliding window produces the same bytes as the one-shot decoder
+    // on output far larger than its buffer.
+    import zipd.compressor.deflate_enc_huffman : deflateEncode,
+        deflateEncodeBound;
+
+    auto data = new ubyte[1_500_000];
+    uint seed = 5;
+    foreach (i, ref b; data)
+    {
+        seed = seed * 1664525 + 1013904223;
+        b = (seed >> 28) == 0 ? cast(ubyte)(seed >> 16)
+            : cast(ubyte)("sliding window "[i % 15]);
+    }
+    auto enc = new ubyte[deflateEncodeBound(data.length)];
+    auto e = deflateEncode(data, enc, 6);
+    assert(e.ok);
+    size_t at = 0;
+    auto r = deflateDecodeToSink(enc[0 .. e.value], (scope const(ubyte)[] p) {
+        assert(p == data[at .. at + p.length]);
+        at += p.length;
+        return true;
+    });
+    assert(r.ok && r.value.produced == data.length && at == data.length);
+    assert(r.value.consumed == e.value);
+    assert(deflateDecodeToSink(enc[0 .. e.value],
+        (scope const(ubyte)[]) => false).error.kind == ErrorKind.io);
 }

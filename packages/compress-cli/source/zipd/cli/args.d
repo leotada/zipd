@@ -47,8 +47,8 @@ Result!Options parseArgs(scope string[] argv) @safe
         case "decompress": case "d": o.command = Command.decompress; break;
         case "test":       case "t": o.command = Command.test;       break;
         case "info":                  o.command = Command.info;       break;
-        case "-h": case "--help":
-            return failure!Options(ErrorKind.invalidArgs, helpText);
+        case "-h": case "--help": case "help":
+            return success(o); // Command.none prints the help
         default:
             return failure!Options(ErrorKind.invalidArgs,
                 "unknown command");
@@ -156,10 +156,10 @@ Result!Options parseArgs(scope string[] argv) @safe
         return failure!Options(ErrorKind.invalidArgs,
             "--stdout and -o are mutually exclusive");
 
+    if (o.input.length == 0)
+        return failure!Options(ErrorKind.invalidArgs, "missing <input>");
     if (o.command == Command.compress || o.command == Command.decompress)
     {
-        if (o.input.length == 0)
-            return failure!Options(ErrorKind.invalidArgs, "missing <input>");
         if (!o.useStdout && o.output.length == 0)
             return failure!Options(ErrorKind.invalidArgs,
                 "missing -o <output> (or pass --stdout)");
@@ -194,35 +194,63 @@ private Result!uint parseUint(scope string s) pure nothrow @nogc @safe
     return success(v);
 }
 
+/// Parse a byte count with an optional binary suffix: `K`, `KB`, `KiB`
+/// and likewise for M and G, in any case.
 private Result!size_t parseSize(scope string s) pure nothrow @nogc @safe
 {
     if (s.length == 0)
         return failure!size_t(ErrorKind.invalidArgs, "empty size");
-    size_t mult = 1;
-    auto digits = s;
-    const last = s[$ - 1];
-    if (last == 'k' || last == 'K') { mult = 1024; digits = s[0 .. $ - 1]; }
-    else if (last == 'm' || last == 'M') { mult = 1024 * 1024; digits = s[0 .. $ - 1]; }
-    else if (last == 'g' || last == 'G') { mult = 1024 * 1024 * 1024; digits = s[0 .. $ - 1]; }
-    if (digits.length == 0)
+    size_t n = 0;
+    while (n < s.length && s[n] >= '0' && s[n] <= '9')
+        n++;
+    if (n == 0)
         return failure!size_t(ErrorKind.invalidArgs, "missing size value");
     size_t v = 0;
-    foreach (c; digits)
+    foreach (c; s[0 .. n])
     {
-        if (c < '0' || c > '9')
-            return failure!size_t(ErrorKind.invalidArgs, "not a size");
         const d = cast(size_t)(c - '0');
-        if (v > (size_t.max / 10))
+        if (v > (size_t.max - d) / 10)
             return failure!size_t(ErrorKind.invalidArgs, "size overflow");
         v = v * 10 + d;
+    }
+
+    const suffix = s[n .. $];
+    size_t mult = 1;
+    if (suffix.length > 0)
+    {
+        switch (suffix[0] | 0x20)
+        {
+            case 'k': mult = 1024; break;
+            case 'm': mult = 1024 * 1024; break;
+            case 'g': mult = 1024 * 1024 * 1024; break;
+            default:
+                return failure!size_t(ErrorKind.invalidArgs, "not a size");
+        }
+        const tail = suffix[1 .. $];
+        const ok = tail.length == 0
+            || (tail.length == 1 && (tail[0] | 0x20) == 'b')
+            || (tail.length == 2 && (tail[0] | 0x20) == 'i'
+                && (tail[1] | 0x20) == 'b');
+        if (!ok)
+            return failure!size_t(ErrorKind.invalidArgs, "not a size");
     }
     if (v != 0 && mult > size_t.max / v)
         return failure!size_t(ErrorKind.invalidArgs, "size overflow");
     return success(v * mult);
 }
 
+@safe unittest
+{
+    assert(parseSize("123").value == 123);
+    assert(parseSize("4k").value == 4096 && parseSize("4KB").value == 4096);
+    assert(parseSize("2MiB").value == 2 << 20 && parseSize("1gib").value == 1 << 30);
+    foreach (bad; ["", "k", "4x", "4ki", "4kbb", "18446744073709551616",
+                   "18446744073709551615k"])
+        assert(!parseSize(bad).ok);
+}
+
 enum string helpText =
-"zipd - safe high-level D gzip-compatible compressor
+"zipd - safe high-level D compressor (gzip and zstd)
 
 Usage:
   zipd compress   <input> -o <output> [options]
@@ -232,10 +260,10 @@ Usage:
 
 Options:
   --level N         Compression level 1..9 (default 6; ignored in --store mode)
-  --threads N       Worker count, 0 = auto (Phase 3)
+  --threads N       Worker count 0..128, 0 = auto (default)
   --chunk-size SIZE Independent block size, e.g. 256k, 1m, 4m
   --codec NAME      deflate (gzip, default) or zstd; .zst output implies zstd
-  --store           Use uncompressed DEFLATE blocks (Phase 1 default)
+  --store           Store without compressing
   --stdout          Write to stdout (mutually exclusive with -o)
   --force           Overwrite output
   --name            Store original filename in gzip FNAME field
@@ -276,6 +304,13 @@ Options:
     r = parseArgs(["zipd", "compress", "in", "-o", "out", "--codec", "zstd"]);
     assert(r.ok && r.value.settings.container == ContainerKind.zstd);
     assert(!parseArgs(["zipd", "compress", "in", "-o", "o", "--codec", "x"]).ok);
+}
+
+@safe unittest
+{
+    auto h = parseArgs(["zipd", "--help"]);
+    assert(h.ok && h.value.command == Command.none);
+    assert(!parseArgs(["zipd", "test"]).ok);
 }
 
 @safe unittest

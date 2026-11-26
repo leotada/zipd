@@ -88,19 +88,80 @@ void removeFileNoThrow(scope const(char)[] path) @trusted nothrow
     }
 }
 
+version (unittest)
+{
+    /// Number of entries in `dir`.
+    ///
+    /// Safety: iterates a directory by name; only counts leave.
+    size_t entryCount(string dir) @trusted
+    {
+        import std.file : dirEntries, SpanMode;
+        size_t n;
+        foreach (e; dirEntries(dir, SpanMode.shallow))
+            n++;
+        return n;
+    }
+
+    /// Remove `dir` and its contents.
+    ///
+    /// Safety: file system calls on a string; nothing escapes.
+    void removeTree(string dir) @trusted
+    {
+        import std.file : rmdirRecurse;
+        rmdirRecurse(dir);
+    }
+}
+
 /**
  * Return the size of `f` in bytes, or 0 if the size cannot be
- * determined (e.g., pipes).
+ * determined (e.g., pipes, for which Phobos reports `ulong.max`).
  *
  * Safety: `File.size` queries the OS; no caller memory is touched.
- * The cast from `ulong` to `ulong` is identity.
  */
 ulong fileSize(ref File f) @trusted nothrow
 {
     try
-        return f.size;
+    {
+        const n = f.size;
+        return n == ulong.max ? 0 : n;
+    }
     catch (Exception)
         return 0;
+}
+
+/**
+ * The process's standard output as a `File`.
+ *
+ * Safety: copies a reference-counted handle; the global itself is never
+ * reassigned by this program.
+ */
+File standardOutput() @trusted
+{
+    import std.stdio : stdout;
+    return stdout;
+}
+
+/**
+ * Print GC statistics to standard error.
+ *
+ * Safety: both calls only return plain counters by value.
+ */
+void writeGcStats() @trusted nothrow
+{
+    import core.memory : GC;
+    import std.stdio : stderr;
+    try
+    {
+        auto ps = GC.profileStats();
+        auto s = GC.stats();
+        stderr.writefln("[DEBUG] GC usage: %d bytes used in heap, %d bytes free",
+            s.usedSize, s.freeSize);
+        stderr.writefln("[DEBUG] GC profile: %d collections, max pause: %s, total pause: %s",
+            ps.numCollections, ps.maxPauseTime, ps.totalPauseTime);
+    }
+    catch (Exception)
+    {
+    }
 }
 
 /**
