@@ -48,6 +48,9 @@ enum uint maxThreads = 128;
 /// Largest independent block (gzip member or ZSTD frame).
 enum size_t maxChunkSize = 1024 * 1024 * 1024;
 
+/// Default memory governor cap for multi-threaded decompression (2 GiB).
+enum size_t defaultMaxMemory = 2uL << 30;
+
 /// Library-wide compression settings.
 ///
 /// All fields have sane defaults suitable for the CLI; the CLI overrides
@@ -61,10 +64,22 @@ struct CompressionSettings
     uint          level       = 6;
     /// 0 means "auto" (logical CPU count).
     uint          threads     = 0;
-    /// Independent block size for multicore mode.
-    size_t        chunkSize   = 1 * 1024 * 1024;
+    /// Independent block size for multicore mode (0 = auto per codec).
+    size_t        chunkSize   = 0;
     /// When true, the gzip FNAME field carries the original file name.
     bool          storeName   = false;
+    /// Memory budget for multi-threaded decompression (0 = auto, 2 GiB).
+    size_t        maxMemory   = 0;
+}
+
+/// Resolve effective chunk/frame size for `s` (`0` = auto per codec).
+size_t effectiveChunkSize(CompressionSettings s) pure nothrow @nogc @safe
+{
+    if (s.chunkSize > 0)
+        return s.chunkSize;
+    if (s.container == ContainerKind.zph || s.codec == CodecId.zph)
+        return s.level >= 9 ? (128uL << 20) : (64uL << 20);
+    return 1 * 1024 * 1024;
 }
 
 /// Statistics returned to the CLI after a successful operation.
@@ -94,9 +109,6 @@ Result!CompressionSettings normalize(CompressionSettings s) pure nothrow @nogc @
     if (s.level < 1 || s.level > 9)
         return failure!CompressionSettings(ErrorKind.invalidArgs,
             "level must be in 1..9");
-    if (s.chunkSize == 0)
-        return failure!CompressionSettings(ErrorKind.invalidArgs,
-            "chunk-size must be > 0");
     if (s.chunkSize > maxChunkSize)
         return failure!CompressionSettings(ErrorKind.invalidArgs,
             "chunk-size must be at most 1 GiB");
@@ -112,14 +124,25 @@ Result!CompressionSettings normalize(CompressionSettings s) pure nothrow @nogc @
 {
     auto ok = normalize(CompressionSettings.init);
     assert(ok.ok);
+    assert(ok.value.chunkSize == 0);
+    assert(effectiveChunkSize(ok.value) == 1 * 1024 * 1024);
+
+    CompressionSettings zphS;
+    zphS.codec = CodecId.zph;
+    zphS.container = ContainerKind.zph;
+    zphS.level = 6;
+    assert(normalize(zphS).ok);
+    assert(effectiveChunkSize(zphS) == 64uL << 20);
+    zphS.level = 9;
+    assert(effectiveChunkSize(zphS) == 128uL << 20);
+    zphS.chunkSize = 256 * 1024;
+    assert(effectiveChunkSize(zphS) == 256 * 1024);
 
     CompressionSettings bad;
     bad.level = 0;
     assert(!normalize(bad).ok);
 
     bad = CompressionSettings.init;
-    bad.chunkSize = 0;
-    assert(!normalize(bad).ok);
     bad.chunkSize = maxChunkSize + 1;
     assert(!normalize(bad).ok);
 

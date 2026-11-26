@@ -16,7 +16,7 @@ import std.stdio : File;
 import zipd.compressor.errors : Result, ErrorKind, ErrorInfo,
     success, failure, noError;
 import zipd.compressor.settings : CompressionSettings, CompressionStats,
-    ContainerKind, CompressMode, normalize;
+    ContainerKind, CompressMode, effectiveChunkSize, normalize;
 import zipd.compressor.checksum : Crc32;
 import zipd.compressor.deflate_enc : storeEncodeBound;
 import zipd.compressor.deflate_enc_huffman :
@@ -29,11 +29,16 @@ import zipd.compressor.zstd_enc : ZstdEncContext, zstdEncodeFrameWithContext,
     zstdEncodeBound;
 import zipd.compressor.zstd_dec : zstdDecodeToSink;
 import zipd.compressor.zstd_frame : isZstdMagic;
-import zipd.compressor.zph_enc : ZphEncContext, zphEncodeFrame, zphEncodeBound;
 import zipd.compressor.zph_dec : zphDecodeToSink;
 import zipd.compressor.zph_format : isZphMagic;
+import zipd.compressor.zph_v2_enc : ZphV2EncOptions, zphV2EncodeBound;
+import zipd.compressor.zph_v2_format : ZphSidxEntry, ZphV2BlockType,
+    ZphV2Filter, writeV2SidxFooter;
+import zipd.compressor.zph_v2_mt : zphDecodeToSinkMT, zphV2EncodeFrameMT;
 import zipd.compressor.unsafe : readInto, writeAll, flush, fileSize,
-    renameFile, removeFileNoThrow, standardOutput;
+    renameFile, removeFileNoThrow, standardOutput,
+    newMutex, newCondition, mutexLock, mutexUnlock, condWait, condNotifyAll,
+    spawnThread, joinThread;
 
 @safe:
 
@@ -239,6 +244,8 @@ private Result!CompressionStats compressWith(string inputPath,
 private Result!CompressionStats compressStream(ref File inFile,
     ref File outFile, CompressionSettings settings, string inputPath) @safe
 {
+    if (settings.container == ContainerKind.zph)
+        return compressZphV2(inFile, outFile, settings);
     // With several threads, emit independent concatenated frames or
     // members. FNAME only exists in the single-member gzip path.
     const wantThreads = effectiveThreads(settings.threads);
@@ -247,8 +254,6 @@ private Result!CompressionStats compressStream(ref File inFile,
         return compressMultiMember(inFile, outFile, settings, "");
     if (settings.container == ContainerKind.zstd)
         return compressZstd(inFile, outFile, settings);
-    if (settings.container == ContainerKind.zph)
-        return compressZph(inFile, outFile, settings);
     return compressGzip(inFile, outFile, settings, inputPath);
 }
 
@@ -287,38 +292,377 @@ private Result!CompressionStats compressZstd(ref File inFile,
     return success(st);
 }
 
-/// Single-thread ZPH: one frame per segment.
-private Result!CompressionStats compressZph(ref File inFile,
+/// Deterministic single-thread and multi-thread ZPH v2 compression.
+/// Single-frame inputs use all `wantThreads` intra-frame; multi-frame inputs
+/// emit independent frames with a trailing `SIDX` seek index.
+private Result!CompressionStats compressZphV2(ref File inFile,
     ref File outFile, CompressionSettings settings) @safe
 {
-    CompressionStats st;
-    ZphEncContext ctx;
-    ubyte[] encBuf;
-    bool first = true;
-    while (true)
+    immutable size_t frameBytes = effectiveChunkSize(settings);
+    immutable size_t wantThreads = effectiveThreads(settings.threads);
+
+    ZphV2EncOptions opts;
+    opts.level = settings.level;
+    if (settings.mode == CompressMode.store)
     {
-        auto seg = readUpTo(inFile, segmentBytes);
-        if (!seg.ok)
-            return failure!CompressionStats(seg.error.kind, seg.error.message);
-        const(ubyte)[] data = seg.value;
-        if (data.length == 0 && !first)
-            break;
-        first = false;
-        const need = zphEncodeBound(data.length);
-        if (encBuf.length < need)
-            encBuf = new ubyte[need];
-        auto enc = zphEncodeFrame(ctx, data, encBuf, settings.level,
-            settings.mode == CompressMode.store);
+        opts.forceBlockType = ZphV2BlockType.raw;
+        opts.forceFilter = ZphV2Filter.none;
+    }
+
+    auto seg0 = readUpTo(inFile, frameBytes);
+    if (!seg0.ok)
+        return failure!CompressionStats(seg0.error.kind, seg0.error.message);
+
+    if (seg0.value.length < frameBytes)
+    {
+        auto encBuf = new ubyte[zphV2EncodeBound(seg0.value.length)];
+        auto enc = zphV2EncodeFrameMT(seg0.value, encBuf, opts, wantThreads);
         if (!enc.ok)
             return failure!CompressionStats(enc.error.kind, enc.error.message);
         if (!safeWrite(outFile, encBuf[0 .. enc.value]))
             return failure!CompressionStats(ErrorKind.io, "write failed");
-        st.inputBytes += data.length;
-        st.outputBytes += enc.value;
-        st.blocks++;
-        if (data.length < segmentBytes)
-            break;
+        CompressionStats st;
+        st.inputBytes = seg0.value.length;
+        st.outputBytes = enc.value;
+        st.blocks = 1;
+        return success(st);
     }
+
+    auto seg1 = readUpTo(inFile, frameBytes);
+    if (!seg1.ok)
+        return failure!CompressionStats(seg1.error.kind, seg1.error.message);
+
+    if (seg1.value.length == 0)
+    {
+        auto encBuf = new ubyte[zphV2EncodeBound(seg0.value.length)];
+        auto enc = zphV2EncodeFrameMT(seg0.value, encBuf, opts, wantThreads);
+        if (!enc.ok)
+            return failure!CompressionStats(enc.error.kind, enc.error.message);
+        if (!safeWrite(outFile, encBuf[0 .. enc.value]))
+            return failure!CompressionStats(ErrorKind.io, "write failed");
+        CompressionStats st;
+        st.inputBytes = seg0.value.length;
+        st.outputBytes = enc.value;
+        st.blocks = 1;
+        return success(st);
+    }
+
+    return encodeZphV2MultiFrameStream(inFile, outFile, seg0.value, seg1.value,
+        frameBytes, opts, wantThreads);
+}
+
+private Result!CompressionStats encodeZphV2MultiFrameStream(
+    ref File inFile,
+    ref File outFile,
+    ubyte[] seg0,
+    ubyte[] seg1,
+    size_t frameBytes,
+    ZphV2EncOptions opts,
+    size_t wantThreads) @safe
+{
+    import core.sync.condition : Condition;
+    import core.sync.mutex : Mutex;
+    import core.thread : Thread;
+
+    CompressionStats st;
+    ZphSidxEntry[] sidxEntries;
+
+    size_t activeFrames = 1;
+    if (wantThreads > 1)
+    {
+        activeFrames = frameBytes >= (32uL << 20) ? 2 : 4;
+        if (activeFrames > wantThreads)
+            activeFrames = wantThreads;
+    }
+    immutable size_t intraThreads = wantThreads / activeFrames >= 1
+        ? wantThreads / activeFrames : 1;
+
+    if (activeFrames <= 1)
+    {
+        ubyte[] encBuf = new ubyte[zphV2EncodeBound(frameBytes)];
+        ubyte[] cur = seg0;
+        ubyte[] next = seg1;
+        while (true)
+        {
+            auto enc = zphV2EncodeFrameMT(cur, encBuf, opts, intraThreads);
+            if (!enc.ok)
+                return failure!CompressionStats(enc.error.kind, enc.error.message);
+            if (!safeWrite(outFile, encBuf[0 .. enc.value]))
+                return failure!CompressionStats(ErrorKind.io, "write failed");
+            st.inputBytes += cur.length;
+            st.outputBytes += enc.value;
+            st.blocks++;
+            sidxEntries ~= ZphSidxEntry(enc.value, cur.length);
+
+            if (next.length == 0)
+                break;
+            cur = next;
+            if (cur.length < frameBytes)
+            {
+                next = null;
+            }
+            else
+            {
+                auto more = readUpTo(inFile, frameBytes);
+                if (!more.ok)
+                    return failure!CompressionStats(more.error.kind, more.error.message);
+                next = more.value;
+            }
+        }
+    }
+    else
+    {
+        enum ubyte sEmpty = 0, sSub = 1, sWork = 2, sDone = 3;
+        struct FrameSlot
+        {
+            ubyte state;
+            size_t index;
+            ubyte[] input;
+            ubyte[] output;
+            size_t outputLen;
+            ErrorInfo err;
+        }
+
+        static final class ZphFramePool
+        {
+            Mutex mtx;
+            Condition jobCv;
+            Condition resCv;
+            FrameSlot[] slots;
+            ZphV2EncOptions opts;
+            size_t intraThreads;
+            bool shutdown;
+
+            this(size_t nSlots, ZphV2EncOptions o, size_t intra) @safe
+            {
+                mtx = newMutex();
+                jobCv = newCondition(mtx);
+                resCv = newCondition(mtx);
+                slots = new FrameSlot[nSlots];
+                opts = o;
+                intraThreads = intra;
+            }
+        }
+
+        immutable size_t nSlots = activeFrames * 2;
+        auto pool = new ZphFramePool(nSlots, opts, intraThreads);
+
+        auto workers = new Thread[activeFrames];
+        foreach (wi; 0 .. activeFrames)
+        {
+            workers[wi] = spawnThread(() @safe nothrow {
+                while (true)
+                {
+                    size_t slot = size_t.max;
+                    size_t bestIdx = size_t.max;
+                    mutexLock(pool.mtx);
+                    while (true)
+                    {
+                        if (pool.shutdown)
+                        {
+                            mutexUnlock(pool.mtx);
+                            return;
+                        }
+                        foreach (i, ref sl; pool.slots)
+                        {
+                            if (sl.state == sSub && sl.index < bestIdx)
+                            {
+                                bestIdx = sl.index;
+                                slot = i;
+                            }
+                        }
+                        if (slot != size_t.max)
+                        {
+                            pool.slots[slot].state = sWork;
+                            break;
+                        }
+                        condWait(pool.jobCv);
+                    }
+                    mutexUnlock(pool.mtx);
+
+                    ubyte[] inSlice = pool.slots[slot].input;
+                    ubyte[] outBuf = pool.slots[slot].output;
+                    ErrorInfo err = noError;
+                    size_t produced = 0;
+                    try
+                    {
+                        immutable size_t need = zphV2EncodeBound(inSlice.length);
+                        if (outBuf.length < need)
+                            outBuf = new ubyte[need];
+                        auto er = zphV2EncodeFrameMT(inSlice, outBuf,
+                            pool.opts, pool.intraThreads);
+                        if (!er.ok)
+                            err = er.error;
+                        else
+                            produced = er.value;
+                    }
+                    catch (Exception)
+                    {
+                        err = ErrorInfo(ErrorKind.internal, "zph v2 worker exception");
+                    }
+
+                    mutexLock(pool.mtx);
+                    pool.slots[slot].output = outBuf;
+                    pool.slots[slot].outputLen = produced;
+                    pool.slots[slot].err = err;
+                    pool.slots[slot].state = sDone;
+                    condNotifyAll(pool.resCv);
+                    mutexUnlock(pool.mtx);
+                }
+            });
+        }
+
+        size_t reservedIdx = 0;
+        size_t writeIdx = 0;
+        bool eof = false;
+        ubyte[][2] pre = [seg0, seg1];
+        size_t preIdx = 0;
+        ErrorInfo writeErr = noError;
+
+        while (true)
+        {
+            // Drain ready frames in order.
+            while (true)
+            {
+                mutexLock(pool.mtx);
+                size_t doneSlot = size_t.max;
+                foreach (i, ref sl; pool.slots)
+                {
+                    if (sl.state == sDone && sl.index == writeIdx)
+                    {
+                        doneSlot = i;
+                        break;
+                    }
+                }
+                if (doneSlot == size_t.max)
+                {
+                    mutexUnlock(pool.mtx);
+                    break;
+                }
+                immutable ErrorInfo fErr = pool.slots[doneSlot].err;
+                ubyte[] toWrite = pool.slots[doneSlot].output[0 .. pool.slots[doneSlot].outputLen];
+                immutable size_t inLen = pool.slots[doneSlot].input.length;
+                mutexUnlock(pool.mtx);
+
+                if (!fErr.ok)
+                {
+                    writeErr = fErr;
+                    break;
+                }
+                if (!safeWrite(outFile, toWrite))
+                {
+                    writeErr = ErrorInfo(ErrorKind.io, "write failed");
+                    break;
+                }
+                st.inputBytes += inLen;
+                st.outputBytes += toWrite.length;
+                st.blocks++;
+                sidxEntries ~= ZphSidxEntry(toWrite.length, inLen);
+
+                mutexLock(pool.mtx);
+                pool.slots[doneSlot].input = null;
+                pool.slots[doneSlot].state = sEmpty;
+                ++writeIdx;
+                condNotifyAll(pool.jobCv);
+                mutexUnlock(pool.mtx);
+            }
+            if (!writeErr.ok)
+                break;
+
+            if (!eof)
+            {
+                mutexLock(pool.mtx);
+                size_t emptySlot = size_t.max;
+                foreach (i, ref sl; pool.slots)
+                {
+                    if (sl.state == sEmpty)
+                    {
+                        emptySlot = i;
+                        break;
+                    }
+                }
+                mutexUnlock(pool.mtx);
+                if (emptySlot != size_t.max)
+                {
+                    ubyte[] chunk;
+                    if (preIdx < 2)
+                    {
+                        chunk = pre[preIdx++];
+                        if (chunk.length < frameBytes)
+                            eof = true;
+                    }
+                    else
+                    {
+                        auto rd = readUpTo(inFile, frameBytes);
+                        if (!rd.ok)
+                        {
+                            writeErr = rd.error;
+                            break;
+                        }
+                        chunk = rd.value;
+                        if (chunk.length == 0)
+                        {
+                            eof = true;
+                            continue;
+                        }
+                        if (chunk.length < frameBytes)
+                            eof = true;
+                    }
+
+                    pool.slots[emptySlot].input = chunk;
+                    pool.slots[emptySlot].index = reservedIdx++;
+                    pool.slots[emptySlot].err = noError;
+                    mutexLock(pool.mtx);
+                    pool.slots[emptySlot].state = sSub;
+                    condNotifyAll(pool.jobCv);
+                    mutexUnlock(pool.mtx);
+                    continue;
+                }
+            }
+
+            mutexLock(pool.mtx);
+            if (eof && writeIdx == reservedIdx)
+            {
+                mutexUnlock(pool.mtx);
+                break;
+            }
+            bool anyProgress = false;
+            foreach (ref sl; pool.slots)
+            {
+                if ((sl.state == sDone && sl.index == writeIdx)
+                    || (!eof && sl.state == sEmpty))
+                {
+                    anyProgress = true;
+                    break;
+                }
+            }
+            if (!anyProgress)
+                condWait(pool.resCv);
+            mutexUnlock(pool.mtx);
+        }
+
+        mutexLock(pool.mtx);
+        pool.shutdown = true;
+        condNotifyAll(pool.jobCv);
+        mutexUnlock(pool.mtx);
+        foreach (t; workers)
+            joinThread(t);
+
+        if (!writeErr.ok)
+            return failure!CompressionStats(writeErr.kind, writeErr.message);
+    }
+
+    if (sidxEntries.length > 1)
+    {
+        auto sidxBuf = new ubyte[8 + 4 + 4 + sidxEntries.length * 16];
+        auto sr = writeV2SidxFooter(sidxEntries, sidxBuf);
+        if (!sr.ok)
+            return failure!CompressionStats(sr.error.kind, sr.error.message);
+        if (!safeWrite(outFile, sidxBuf[0 .. sr.value]))
+            return failure!CompressionStats(ErrorKind.io, "write failed");
+        st.outputBytes += sr.value;
+    }
+
     return success(st);
 }
 
@@ -453,44 +797,53 @@ private ErrorInfo putGzipTrailer(ref File f, uint crc, ulong size,
 
 private alias ByteSink = bool delegate(scope const(ubyte)[]) @safe;
 
-/// Decompress `inputPath` (gzip members or ZSTD frames) to `outputPath`,
-/// validating every checksum. The output appears only on success.
+/// Decompress `inputPath` (gzip members, ZSTD frames, or ZPH frames) to
+/// `outputPath`, validating every checksum. The output appears only on success.
 Result!CompressionStats decompressFile(string inputPath,
-                                       string outputPath) @safe
+                                       string outputPath,
+                                       uint threads = 0,
+                                       size_t maxMemory = 0) @safe
 {
     auto src = readInput(inputPath);
     if (!src.ok)
         return failure!CompressionStats(src.error.kind, src.error.message);
     const(ubyte)[] data = src.value;
     return withOutput(outputPath, (ref File o) =>
-        decodeTo(data, (scope const(ubyte)[] part) => safeWrite(o, part)));
+        decodeTo(data, (scope const(ubyte)[] part) => safeWrite(o, part),
+            threads, maxMemory));
 }
 
 /// Decompress `inputPath` to standard output. Bytes are written as they
 /// are decoded, so a corrupt input may leave partial output behind.
-Result!CompressionStats decompressToStdout(string inputPath) @safe
+Result!CompressionStats decompressToStdout(string inputPath,
+                                           uint threads = 0,
+                                           size_t maxMemory = 0) @safe
 {
     auto src = readInput(inputPath);
     if (!src.ok)
         return failure!CompressionStats(src.error.kind, src.error.message);
     const(ubyte)[] data = src.value;
     return withStdout((ref File o) =>
-        decodeTo(data, (scope const(ubyte)[] part) => safeWrite(o, part)));
+        decodeTo(data, (scope const(ubyte)[] part) => safeWrite(o, part),
+            threads, maxMemory));
 }
 
 /// Decode `inputPath` and validate it without writing anything.
-Result!CompressionStats testFile(string inputPath) @safe
+Result!CompressionStats testFile(string inputPath,
+                                 uint threads = 0,
+                                 size_t maxMemory = 0) @safe
 {
     auto src = readInput(inputPath);
     if (!src.ok)
         return failure!CompressionStats(src.error.kind, src.error.message);
-    return decodeTo(src.value, (scope const(ubyte)[]) => true);
+    return decodeTo(src.value, (scope const(ubyte)[]) => true,
+        threads, maxMemory);
 }
 
 /// Decode a gzip, ZSTD or ZPH stream held in memory, passing the output to
 /// `sink` in order. Output memory is bounded by the codec's window.
 Result!CompressionStats decodeTo(const(ubyte)[] src,
-    scope ByteSink sink) @safe
+    scope ByteSink sink, uint threads = 0, size_t maxMemory = 0) @safe
 {
     if (src.length == 0)
         return failure!CompressionStats(ErrorKind.corruptInput,
@@ -500,7 +853,10 @@ Result!CompressionStats decodeTo(const(ubyte)[] src,
     st.inputBytes = src.length;
     if (isZphMagic(src))
     {
-        auto zr = zphDecodeToSink(src, sink);
+        immutable size_t nThreads = effectiveThreads(threads);
+        auto zr = nThreads > 1
+            ? zphDecodeToSinkMT(src, sink, nThreads, maxMemory)
+            : zphDecodeToSink(src, sink);
         if (!zr.ok)
             return failure!CompressionStats(zr.error.kind, zr.error.message);
         st.outputBytes = zr.value.produced;
@@ -767,4 +1123,51 @@ version (Posix) @safe unittest
     const dangling = buildPath(dir, "dangling");
     symlink(buildPath(dir, "nowhere"), dangling);
     assert(outputOccupied(dangling) && !outputOccupied(buildPath(dir, "no")));
+}
+
+@safe unittest
+{
+    // ZPH v2 multi-frame + SIDX file round-trip and strict 1T == 2T == 4T bit-identity.
+    import std.file : read, write;
+    import std.path : buildPath;
+    import zipd.compressor.settings : CodecId;
+    import zipd.compressor.zph_dec : zphInspect;
+
+    const dir = scratchDir("zphv2-mt");
+    scope (exit) removeTree(dir);
+    const inPath = buildPath(dir, "in.bin");
+    const out1 = buildPath(dir, "out1.zph");
+    const out2 = buildPath(dir, "out2.zph");
+    const out4 = buildPath(dir, "out4.zph");
+    const decPath = buildPath(dir, "dec.bin");
+
+    auto payload = new ubyte[700_000];
+    foreach (i, ref b; payload)
+        b = cast(ubyte)((i % 37) ^ ((i >> 7) & 0xFF));
+    write(inPath, payload);
+
+    CompressionSettings s;
+    s.codec = CodecId.zph;
+    s.container = ContainerKind.zph;
+    s.level = 4;
+    s.chunkSize = 256 * 1024; // 3 frames + SIDX
+
+    s.threads = 1;
+    assert(compressFile(inPath, out1, s).ok);
+    s.threads = 2;
+    assert(compressFile(inPath, out2, s).ok);
+    s.threads = 4;
+    assert(compressFile(inPath, out4, s).ok);
+
+    auto b1 = cast(const(ubyte)[]) read(out1);
+    auto b2 = cast(const(ubyte)[]) read(out2);
+    auto b4 = cast(const(ubyte)[]) read(out4);
+    assert(b1 == b2 && b1 == b4, "ZPH v2 multi-frame MT output must be bit-identical");
+
+    auto zi = zphInspect(b1);
+    assert(zi.ok && zi.value.frames == 3 && zi.value.contentSize == payload.length);
+
+    assert(testFile(out1, 4).ok);
+    assert(decompressFile(out1, decPath, 4, 1uL << 20).ok);
+    assert(cast(const(ubyte)[]) read(decPath) == payload);
 }

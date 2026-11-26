@@ -29,9 +29,12 @@ import core.sync.condition : Condition;
 import zipd.compressor.errors : Result, ErrorKind, ErrorInfo,
     success, failure, noError;
 import zipd.compressor.settings : CompressionSettings, CompressionStats,
-    CompressMode, ContainerKind, maxThreads;
+    CompressMode, ContainerKind, effectiveChunkSize, maxThreads;
 import zipd.compressor.zstd_enc : ZstdEncContext, zstdEncodeFrameWithContext, zstdEncodeBound;
-import zipd.compressor.zph_enc : ZphEncContext, zphEncodeFrame, zphEncodeBound;
+import zipd.compressor.zph_v2_enc : ZphV2EncOptions, zphV2EncodeBound;
+import zipd.compressor.zph_v2_format : ZphSidxEntry, ZphV2BlockType,
+    ZphV2Filter, writeV2SidxFooter;
+import zipd.compressor.zph_v2_mt : zphV2EncodeFrameMT;
 import zipd.compressor.checksum : Crc32;
 import zipd.compressor.deflate_enc : storeEncode, storeEncodeBound;
 import zipd.compressor.deflate_enc_huffman :
@@ -121,6 +124,7 @@ Result!CompressionStats compressMultiMember(ref File inFile,
                                             string firstMemberName) @safe
 {
     const workerCount = effectiveThreads(settings.threads);
+    const chunkSize = effectiveChunkSize(settings);
     // Bound in-flight work so memory stays ~ 2 * workers chunks.
     const inFlight = workerCount < 1 ? 2 : workerCount * 2;
     scope pool = new Pool(inFlight, settings.container, settings.mode, settings.level);
@@ -133,6 +137,7 @@ Result!CompressionStats compressMultiMember(ref File inFile,
 
     CompressionStats stats;
     ErrorInfo writeErr;
+    ZphSidxEntry[] sidxEntries;
 
     size_t reservedIdx = 0;
     size_t writeIdx = 0;
@@ -178,6 +183,8 @@ Result!CompressionStats compressMultiMember(ref File inFile,
             stats.inputBytes += inLen;
             stats.outputBytes += toWrite.length;
             stats.blocks++;
+            if (settings.container == ContainerKind.zph)
+                sidxEntries ~= ZphSidxEntry(toWrite.length, inLen);
             firstMemberWritten = true;
 
             // Re-lock to free the slot.
@@ -198,11 +205,11 @@ Result!CompressionStats compressMultiMember(ref File inFile,
             {
                 // Read directly into the slot's input buffer (we own
                 // it while state == empty).
-                if (pool.slots[e].input.length < settings.chunkSize)
-                    pool.slots[e].input = new ubyte[settings.chunkSize];
+                if (pool.slots[e].input.length < chunkSize)
+                    pool.slots[e].input = new ubyte[chunkSize];
                 ubyte[] got;
                 try
-                    got = readInto(inFile, pool.slots[e].input[0 .. settings.chunkSize]);
+                    got = readInto(inFile, pool.slots[e].input[0 .. chunkSize]);
                 catch (Exception)
                 {
                     writeErr = ErrorInfo(ErrorKind.io, "read failed");
@@ -287,6 +294,19 @@ teardown:
 
     if (writeErr.kind != ErrorKind.none)
         return failure!CompressionStats(writeErr.kind, writeErr.message);
+
+    if (settings.container == ContainerKind.zph && sidxEntries.length > 1)
+    {
+        auto sidxBuf = new ubyte[8 + 4 + 4 + sidxEntries.length * 16];
+        auto sr = writeV2SidxFooter(sidxEntries, sidxBuf);
+        if (!sr.ok)
+            return failure!CompressionStats(sr.error.kind, sr.error.message);
+        try
+            writeAll(outFile, sidxBuf[0 .. sr.value]);
+        catch (Exception)
+            return failure!CompressionStats(ErrorKind.io, "write failed");
+        stats.outputBytes += sr.value;
+    }
     return success(stats);
 }
 
@@ -296,7 +316,6 @@ teardown:
 private void workerLoop(scope Pool pool) @safe nothrow
 {
     ZstdEncContext zstdCtx;
-    ZphEncContext zphCtx;
     while (true)
     {
         // Find a job (lowest-index submitted slot) under the lock.
@@ -328,8 +347,7 @@ private void workerLoop(scope Pool pool) @safe nothrow
         {
             auto r = encodeMember(
                 pool.slots[slot].input[0 .. pool.slots[slot].inputLen],
-                pool.container, pool.mode, pool.level, outBuf, zstdCtx,
-                zphCtx);
+                pool.container, pool.mode, pool.level, outBuf, zstdCtx);
             if (!r.ok)
                 err = ErrorInfo(r.error.kind, r.error.message);
             else
@@ -370,16 +388,21 @@ private Result!EncodedMember encodeMember(const(ubyte)[] input,
                                           CompressMode mode,
                                           uint level,
                                           ubyte[] outBuf,
-                                          ref ZstdEncContext zstdCtx,
-                                          ref ZphEncContext zphCtx) @safe
+                                          ref ZstdEncContext zstdCtx) @safe
 {
     if (container == ContainerKind.zph)
     {
-        const need = zphEncodeBound(input.length);
+        const need = zphV2EncodeBound(input.length);
         if (outBuf.length < need)
             outBuf = new ubyte[need];
-        auto r = zphEncodeFrame(zphCtx, input, outBuf, level,
-            mode == CompressMode.store);
+        ZphV2EncOptions opts;
+        opts.level = level;
+        if (mode == CompressMode.store)
+        {
+            opts.forceBlockType = ZphV2BlockType.raw;
+            opts.forceFilter = ZphV2Filter.none;
+        }
+        auto r = zphV2EncodeFrameMT(input, outBuf, opts, 1);
         if (!r.ok)
             return failure!EncodedMember(r.error.kind, r.error.message);
         EncodedMember m;
