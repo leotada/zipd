@@ -13,7 +13,6 @@ import zipd.compressor.zstd_sequences;
 
 @safe:
 
-private enum uint hashLog = 17;
 private enum uint noPos = uint.max;
 
 /// Result of a block parse.
@@ -28,22 +27,24 @@ struct LevelParams
 {
     uint chainDepth;
     bool useLazy;
+    uint windowLog;
+    uint hashLog;
 }
 
-/// Level table.
+/// Level table. Inputs shorter than the window use a smaller one.
 LevelParams levelParams(uint level) pure nothrow @nogc
 {
     static immutable LevelParams[10] table = [
-        LevelParams(1, false),    // 0 (unused)
-        LevelParams(1, false),    // 1
-        LevelParams(2, false),    // 2
-        LevelParams(4, false),    // 3
-        LevelParams(8, true),     // 4
-        LevelParams(16, true),    // 5
-        LevelParams(32, true),    // 6
-        LevelParams(64, true),    // 7
-        LevelParams(128, true),   // 8
-        LevelParams(512, true),   // 9
+        LevelParams(1, false, 20, 17),    // 0 (unused)
+        LevelParams(1, false, 20, 17),    // 1
+        LevelParams(2, false, 20, 17),    // 2
+        LevelParams(4, false, 20, 17),    // 3
+        LevelParams(8, true, 20, 17),     // 4
+        LevelParams(16, true, 20, 17),    // 5
+        LevelParams(32, true, 20, 17),    // 6
+        LevelParams(64, true, 20, 17),    // 7
+        LevelParams(48, true, 22, 18),    // 8
+        LevelParams(128, true, 22, 18),   // 9
     ];
     return table[level > 9 ? 9 : level];
 }
@@ -63,6 +64,7 @@ struct ZstdMatcher
     private uint[] chain;
     private uint windowSize;
     private uint windowMask;
+    private uint hashLog;
     private uint depth;
     private bool useLazy;
 
@@ -72,10 +74,11 @@ struct ZstdMatcher
         data = input;
         windowSize = 1u << windowLog;
         windowMask = windowSize - 1;
+        const p = levelParams(level);
+        hashLog = p.hashLog;
         head = new uint[1u << hashLog];
         head[] = noPos;
         chain = new uint[windowSize];
-        const p = levelParams(level);
         depth = p.chainDepth;
         useLazy = p.useLazy;
     }
@@ -88,6 +91,8 @@ struct ZstdMatcher
         data = input;
         windowSize = 1u << windowLog;
         windowMask = windowSize - 1;
+        const p = levelParams(level);
+        hashLog = p.hashLog;
         if (headBuf.length < (1u << hashLog))
             headBuf = new uint[1u << hashLog];
         head = headBuf[0 .. (1u << hashLog)];
@@ -95,7 +100,6 @@ struct ZstdMatcher
         if (chainBuf.length < windowSize)
             chainBuf = new uint[windowSize];
         chain = chainBuf[0 .. windowSize];
-        const p = levelParams(level);
         depth = p.chainDepth;
         useLazy = p.useLazy;
     }

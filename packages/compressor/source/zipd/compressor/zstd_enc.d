@@ -3,14 +3,13 @@
  *
  * Emits a single RFC 8878 frame with a declared content size and an
  * XXH64 content checksum. Blocks (<= 128 KiB) are encoded as RLE, raw, or
- * compressed (Huffman literals + FSE-coded sequences, with predefined,
- * RLE or per-block FSE tables). Repeat-mode tables and treeless literals
- * are not emitted; every compressed block is self-contained.
+ * compressed (Huffman literals + FSE-coded sequences). Each block picks
+ * the cheapest of predefined, RLE, per-block and repeated FSE tables,
+ * and may reuse the previous Huffman tree (treeless literals).
  */
 module zipd.compressor.zstd_enc;
 
 import core.bitop : bsr;
-import std.math : log2;
 
 import zipd.compressor.errors : Result, ErrorKind, success, failure;
 import zipd.compressor.xxhash : xxh64Low32;
@@ -24,13 +23,10 @@ import zipd.compressor.zstd_tables;
 
 @safe:
 
-/// Largest window the encoder advertises (1 MiB).
-enum uint zstdMaxEncoderWindowLog = 20;
-
 /// Worst-case output size for `inputLen` bytes.
 size_t zstdEncodeBound(size_t inputLen) pure nothrow @nogc
 {
-    const blocks = inputLen / zstdBlockMaxSize + 1;
+    const blocks = inputLen / splitChunk + 1;
     return 16 + blocks * zstdBlockHeaderSize + inputLen + zstdChecksumSize;
 }
 
@@ -57,30 +53,86 @@ private size_t litSizeHeader(uint type, size_t n, scope ubyte[] o)
     return 3;
 }
 
-/// Try a Huffman-compressed literals section. Returns its size, or 0 if
-/// it does not fit or is not representable.
+/// Entropy tables the decoder holds after the last emitted block.
+private struct EntropyState
+{
+    HuffmanEncTable huff;
+    bool huffValid;
+    PrevTable ll, of, ml;
+
+    void reset() pure nothrow @nogc
+    {
+        huffValid = ll.valid = of.valid = ml.valid = false;
+    }
+}
+
+/// An FSE table available to Repeat_Mode, with the counts it came from.
+private struct PrevTable
+{
+    bool valid;
+    uint tableLog;
+    short[mlSymbolCount] norm;
+    FseCTable ct;
+}
+
+/// Coded size of `hist` in bits, or `ulong.max` if `t` lacks a symbol.
+private ulong huffmanBits(ref const HuffmanEncTable t,
+    scope ref const uint[256] hist) pure nothrow @nogc
+{
+    ulong bits = 0;
+    foreach (s; 0 .. 256)
+        if (hist[s] != 0)
+        {
+            if (t.len[s] == 0)
+                return ulong.max;
+            bits += cast(ulong) hist[s] * t.len[s];
+        }
+    return bits;
+}
+
+/// Try a Huffman-compressed literals section, reusing the tree in `es`
+/// when that is cheaper. Returns its size, or 0 if it does not fit or is
+/// not representable.
 private size_t tryHuffmanLiterals(scope const(ubyte)[] lits, scope ubyte[] o,
-    scope ubyte[] tmp) pure nothrow @nogc
+    scope ubyte[] tmp, ref EntropyState es) pure nothrow @nogc
 {
     const n = lits.length;
     uint[256] hist;
     foreach (b; lits)
         hist[b]++;
-    HuffmanEncTable t;
-    if (!buildHuffmanEncTable(t, hist[]))
-        return 0;
 
+    const prevBits = es.huffValid ? huffmanBits(es.huff, hist) : ulong.max;
+    HuffmanEncTable fresh;
     ubyte[300] tree;
-    auto tr = writeHuffmanTreeDescription(t, tree[]);
-    if (!tr.ok)
+    size_t treeLen = 0;
+    ulong freshBits = ulong.max;
+    if (n >= 32 && buildHuffmanEncTable(fresh, hist[]))
+    {
+        auto tr = writeHuffmanTreeDescription(fresh, tree[]);
+        if (tr.ok)
+        {
+            treeLen = tr.value;
+            freshBits = huffmanBits(fresh, hist) + 8 * treeLen;
+        }
+    }
+    if (prevBits == ulong.max && freshBits == ulong.max)
         return 0;
+    const treeless = prevBits <= freshBits;
+    const estimate = (treeless ? prevBits : freshBits) / 8;
+    if (estimate >= n)
+        return 0;
+    if (treeless)
+        treeLen = 0;
+    else
+        es.huff = fresh;
 
-    const four = n >= 256;
+    // One stream saves the jump table; it can describe up to 1023 bytes.
+    const four = n >= 1024 || (n >= 256 && !treeless);
     size_t streamBytes = 0;
     size_t[3] sz;
     if (!four)
     {
-        auto e = huffEncodeStream(t, lits, tmp);
+        auto e = huffEncodeStream(es.huff, lits, tmp);
         if (!e.ok)
             return 0;
         streamBytes = e.value;
@@ -93,7 +145,7 @@ private size_t tryHuffmanLiterals(scope const(ubyte)[] lits, scope ubyte[] o,
         {
             const lo = k * seg;
             const hi = k == 3 ? n : (k + 1) * seg;
-            auto e = huffEncodeStream(t, lits[lo .. hi], tmp[off .. $]);
+            auto e = huffEncodeStream(es.huff, lits[lo .. hi], tmp[off .. $]);
             if (!e.ok)
                 return 0;
             if (k < 3)
@@ -107,7 +159,7 @@ private size_t tryHuffmanLiterals(scope const(ubyte)[] lits, scope ubyte[] o,
         streamBytes = off;
     }
 
-    const comp = tr.value + (four ? 6 : 0) + streamBytes;
+    const comp = treeLen + (four ? 6 : 0) + streamBytes;
     uint fmt, nbits;
     size_t hdr;
     if (!four)
@@ -131,13 +183,13 @@ private size_t tryHuffmanLiterals(scope const(ubyte)[] lits, scope ubyte[] o,
     if (o.length < hdr + comp)
         return 0;
 
-    const ulong v = 2 | (fmt << 2) | (cast(ulong) n << 4)
+    const ulong v = (treeless ? 3 : 2) | (fmt << 2) | (cast(ulong) n << 4)
         | (cast(ulong) comp << (4 + nbits));
     foreach (i; 0 .. hdr)
         o[i] = cast(ubyte)((v >> (8 * i)) & 0xFF);
     size_t p = hdr;
-    o[p .. p + tr.value] = tree[0 .. tr.value];
-    p += tr.value;
+    o[p .. p + treeLen] = tree[0 .. treeLen];
+    p += treeLen;
     if (four)
     {
         foreach (k; 0 .. 3)
@@ -151,7 +203,8 @@ private size_t tryHuffmanLiterals(scope const(ubyte)[] lits, scope ubyte[] o,
 }
 
 private size_t encodeLiterals(scope const(ubyte)[] lits, scope ubyte[] o,
-    scope ubyte[] tmp) pure nothrow @nogc
+    scope ubyte[] tmp, ref EntropyState es, ref HuffmanEncTable saved)
+    pure nothrow @nogc
 {
     const n = lits.length;
     if (n >= 2)
@@ -172,11 +225,20 @@ private size_t encodeLiterals(scope const(ubyte)[] lits, scope ubyte[] o,
     }
     ubyte[4] probe;
     const rawHdr = litSizeHeader(0, n, probe[]);
-    if (n >= 32)
+    if (n >= 32 || (n >= 8 && es.huffValid))
     {
-        const hs = tryHuffmanLiterals(lits, o, tmp);
-        if (hs != 0 && hs < rawHdr + n)
+        const hadTree = es.huffValid;
+        if (hadTree)
+            saved = es.huff;
+        const hs = tryHuffmanLiterals(lits, o, tmp, es);
+        // Literals that barely shrink are faster to decode when raw.
+        if (hs != 0 && hs + (n >> 6) + 2 < rawHdr + n)
+        {
+            es.huffValid = true;
             return hs;
+        }
+        if (hadTree)
+            es.huff = saved;
     }
     const h = litSizeHeader(0, n, o);
     o[h .. h + n] = lits[];
@@ -189,6 +251,7 @@ private size_t encodeLiterals(scope const(ubyte)[] lits, scope ubyte[] o,
 private enum uint modePredefined = 0;
 private enum uint modeRle = 1;
 private enum uint modeFse = 2;
+private enum uint modeRepeat = 3;
 
 private struct TableChoice
 {
@@ -196,6 +259,24 @@ private struct TableChoice
     ubyte rleSymbol;
     ubyte[300] header;
     size_t headerLen;
+}
+
+/// Cost in bits of coding `hist` with `norm`, or `inf` if a symbol is
+/// missing from it.
+private double tableCost(scope const(uint)[] hist, uint symCount,
+    scope const(short)[] norm, uint tableLog, double inf) pure nothrow @nogc
+{
+    double cost = 0;
+    foreach (s; 0 .. symCount)
+    {
+        if (hist[s] == 0)
+            continue;
+        if (s >= norm.length || norm[s] == 0)
+            return inf;
+        cost += hist[s] * (cast(double) tableLog
+            - fastLog2(norm[s] < 1 ? 1 : norm[s]));
+    }
+    return cost;
 }
 
 private double fastLog2(uint v) pure nothrow @nogc
@@ -242,44 +323,34 @@ private double fastLog2(uint v) pure nothrow @nogc
 
 private bool chooseTable(scope const(uint)[] hist, uint symCount, size_t nSeq,
     uint maxLog, scope const(short)[] defNorm, uint defLog,
-    ref FseCTable ct, ref TableChoice tc) pure nothrow @nogc
+    ref PrevTable prev, ref TableChoice tc) pure nothrow @nogc
 {
-    uint distinct = 0, maxSym = 0, only = 0;
+    uint distinct = 0, maxSym = 0;
     foreach (s; 0 .. symCount)
         if (hist[s] != 0)
         {
             distinct++;
             maxSym = s;
-            only = s;
         }
     if (distinct == 0)
         return false;
     if (distinct == 1)
     {
         tc.mode = modeRle;
-        tc.rleSymbol = cast(ubyte) only;
+        tc.rleSymbol = cast(ubyte) maxSym;
         tc.headerLen = 0;
-        makeRleCTable(ct);
+        makeRleCTable(prev.ct);
+        prev.valid = false;
         return true;
     }
 
     enum double inf = 1e300;
-    double predCost = 0;
-    foreach (s; 0 .. symCount)
-    {
-        if (hist[s] == 0)
-            continue;
-        if (s >= defNorm.length || defNorm[s] == 0)
-        {
-            predCost = inf;
-            break;
-        }
-        const nv = defNorm[s] < 1 ? 1 : defNorm[s];
-        predCost += hist[s] * (cast(double) defLog - fastLog2(cast(uint) nv));
-    }
+    const predCost = tableCost(hist, symCount, defNorm, defLog, inf);
+    const repCost = prev.valid
+        ? tableCost(hist, symCount, prev.norm[], prev.tableLog, inf) : inf;
 
     double dynCost = inf;
-    short[256] norm;
+    short[mlSymbolCount] norm;
     const tl = optimalTableLog(maxLog, nSeq, maxSym);
     size_t hlen = 0;
     if (normalizeCounts(hist, maxSym + 1, nSeq, tl, norm[]).ok)
@@ -288,24 +359,32 @@ private bool chooseTable(scope const(uint)[] hist, uint symCount, size_t nSeq,
         if (hw.ok)
         {
             hlen = hw.value;
-            dynCost = cast(double) hlen * 8;
-            foreach (s; 0 .. maxSym + 1)
-                if (hist[s] != 0)
-                    dynCost += hist[s] * (cast(double) tl - fastLog2(cast(uint) (norm[s] < 1 ? 1 : norm[s])));
+            dynCost = hlen * 8 + tableCost(hist, maxSym + 1, norm[], tl, inf);
         }
     }
 
-    if (predCost >= inf && dynCost >= inf)
+    if (predCost >= inf && dynCost >= inf && repCost >= inf)
         return false;
+    tc.headerLen = 0;
+    if (repCost < inf && repCost <= predCost && repCost <= dynCost)
+    {
+        tc.mode = modeRepeat;
+        return true;
+    }
     if (predCost <= dynCost)
     {
         tc.mode = modePredefined;
-        tc.headerLen = 0;
-        return buildFseCTable(ct, defNorm, cast(uint) defNorm.length, defLog).ok;
+        prev.valid = false;
+        return buildFseCTable(prev.ct, defNorm, cast(uint) defNorm.length,
+            defLog).ok;
     }
     tc.mode = modeFse;
     tc.headerLen = hlen;
-    return buildFseCTable(ct, norm[], maxSym + 1, tl).ok;
+    prev.valid = true;
+    prev.tableLog = tl;
+    prev.norm[] = 0;
+    prev.norm[0 .. maxSym + 1] = norm[0 .. maxSym + 1];
+    return buildFseCTable(prev.ct, norm[], maxSym + 1, tl).ok;
 }
 
 private struct EncWorkspace
@@ -340,13 +419,16 @@ private struct EncWorkspace
 struct ZstdEncContext
 {
     private EncWorkspace ws;
+    /// Tables known to the decoder, and those of the block in progress.
+    private EntropyState known, pending;
+    private HuffmanEncTable savedTree;
     private uint[] headBuf;
     private uint[] chainBuf;
 }
 
 /// Write the sequences section. Returns bytes written or 0 on failure.
-private size_t encodeSequences(ref EncWorkspace ws, size_t n, scope ubyte[] o)
-    pure nothrow @nogc
+private size_t encodeSequences(ref EncWorkspace ws, size_t n, scope ubyte[] o,
+    ref EntropyState es) pure nothrow @nogc
 {
     size_t pos = 0;
     if (o.length < 8)
@@ -384,14 +466,13 @@ private size_t encodeSequences(ref EncWorkspace ws, size_t n, scope ubyte[] o)
         ofH[ws.ofc[i]]++;
     }
 
-    FseCTable llT, ofT, mlT;
     TableChoice llC, ofC, mlC;
     if (!chooseTable(llH[], llSymbolCount, n, maxLlAccuracyLog,
-            llDefaultNorm[], predefinedLlAccuracyLog, llT, llC)
+            llDefaultNorm[], predefinedLlAccuracyLog, es.ll, llC)
         || !chooseTable(ofH[], ofSymbolCount, n, maxOfAccuracyLog,
-            ofDefaultNorm[], predefinedOfAccuracyLog, ofT, ofC)
+            ofDefaultNorm[], predefinedOfAccuracyLog, es.of, ofC)
         || !chooseTable(mlH[], mlSymbolCount, n, maxMlAccuracyLog,
-            mlDefaultNorm[], predefinedMlAccuracyLog, mlT, mlC))
+            mlDefaultNorm[], predefinedMlAccuracyLog, es.ml, mlC))
         return 0;
 
     o[pos++] = cast(ubyte)((llC.mode << 6) | (ofC.mode << 4) | (mlC.mode << 2));
@@ -414,9 +495,9 @@ private size_t encodeSequences(ref EncWorkspace ws, size_t n, scope ubyte[] o)
     auto w = ZstdBackBitWriter(o[pos .. $]);
     uint stLL, stOF, stML;
     const last = n - 1;
-    if (!mlT.rle) stML = fseInitState(mlT, ws.mlc[last]);
-    if (!ofT.rle) stOF = fseInitState(ofT, ws.ofc[last]);
-    if (!llT.rle) stLL = fseInitState(llT, ws.llc[last]);
+    if (!es.ml.ct.rle) stML = fseInitState(es.ml.ct, ws.mlc[last]);
+    if (!es.of.ct.rle) stOF = fseInitState(es.of.ct, ws.ofc[last]);
+    if (!es.ll.ct.rle) stLL = fseInitState(es.ll.ct, ws.llc[last]);
 
     void extras(size_t i) pure nothrow @nogc @safe
     {
@@ -433,34 +514,109 @@ private size_t encodeSequences(ref EncWorkspace ws, size_t n, scope ubyte[] o)
     while (i > 0)
     {
         i--;
-        if (!ofT.rle) fseEncodeSymbol(w, ofT, stOF, ws.ofc[i]);
-        if (!mlT.rle) fseEncodeSymbol(w, mlT, stML, ws.mlc[i]);
-        if (!llT.rle) fseEncodeSymbol(w, llT, stLL, ws.llc[i]);
+        if (!es.of.ct.rle) fseEncodeSymbol(w, es.of.ct, stOF, ws.ofc[i]);
+        if (!es.ml.ct.rle) fseEncodeSymbol(w, es.ml.ct, stML, ws.mlc[i]);
+        if (!es.ll.ct.rle) fseEncodeSymbol(w, es.ll.ct, stLL, ws.llc[i]);
         extras(i);
     }
-    if (!mlT.rle) fseFlushState(w, mlT, stML);
-    if (!ofT.rle) fseFlushState(w, ofT, stOF);
-    if (!llT.rle) fseFlushState(w, llT, stLL);
+    if (!es.ml.ct.rle) fseFlushState(w, es.ml.ct, stML);
+    if (!es.of.ct.rle) fseFlushState(w, es.of.ct, stOF);
+    if (!es.ll.ct.rle) fseFlushState(w, es.ll.ct, stLL);
     auto f = w.finish();
     if (!f.ok)
         return 0;
     return pos + f.value;
 }
 
-/// Encode block `[start, end)` as a compressed block body. Returns the
-/// body size, or 0 if it could not be produced.
-private size_t compressBlock(ref EncWorkspace ws, scope ref ZstdMatcher m,
+/// Encode block `[start, end)` as a compressed block body in `ctx.ws.blk`.
+/// Returns the body size, or 0 if it could not be produced. The entropy
+/// tables the block would leave behind end up in `ctx.pending`.
+private size_t compressBlock(ref ZstdEncContext ctx, scope ref ZstdMatcher m,
     size_t start, size_t end, ref uint[3] rep) pure nothrow @nogc
 {
-    auto pr = m.parseBlock(start, end, rep, ws.seqs, ws.lits);
-    const ls = encodeLiterals(ws.lits[0 .. pr.nLit], ws.blk, ws.tmp);
+    auto pr = m.parseBlock(start, end, rep, ctx.ws.seqs, ctx.ws.lits);
+    ctx.pending = ctx.known;
+    const ls = encodeLiterals(ctx.ws.lits[0 .. pr.nLit], ctx.ws.blk,
+        ctx.ws.tmp, ctx.pending, ctx.savedTree);
     if (ls == 0)
         return 0;
-    const ss = encodeSequences(ws, pr.nSeq, ws.blk[ls .. $]);
+    const ss = encodeSequences(ctx.ws, pr.nSeq, ctx.ws.blk[ls .. $],
+        ctx.pending);
     if (ss == 0)
         return 0;
     return ls + ss;
 }
+
+// ------------------------------------------------------------------ //
+// Block boundaries
+
+/// Granularity of block boundaries.
+private enum size_t splitChunk = 8 * 1024;
+private enum uint splitHashLog = 9;
+
+/// Sampled histogram of byte pairs.
+private struct Fingerprint
+{
+    uint[1 << splitHashLog] count;
+    uint total;
+
+    void add(scope const(ubyte)[] d) pure nothrow @nogc
+    {
+        for (size_t i = 0; i + 1 < d.length; i += 3)
+        {
+            const v = d[i] | (cast(uint) d[i + 1] << 8);
+            count[(v * 2654435761u) >> (32 - splitHashLog)]++;
+            total++;
+        }
+    }
+
+    void merge(scope ref const Fingerprint o) pure nothrow @nogc
+    {
+        foreach (i, c; o.count)
+            count[i] += c;
+        total += o.total;
+    }
+
+    /// Distance to `o` in 1/64ths: 0 for equal distributions, 128 for
+    /// disjoint ones.
+    uint distance(scope ref const Fingerprint o) const pure nothrow @nogc
+    {
+        ulong sum = 0;
+        foreach (i, c; o.count)
+        {
+            const a = cast(long) count[i] * o.total;
+            const b = cast(long) c * total;
+            sum += a > b ? a - b : b - a;
+        }
+        return cast(uint)(sum * 64 / (cast(ulong) total * o.total));
+    }
+}
+
+/// Length of the next block: up to 128 KiB, ending early where the
+/// statistics of the data change. Entropy tables then fit each part
+/// (same goal as the zstd 1.5.7 block pre-splitter).
+private size_t nextBlockLength(scope const(ubyte)[] rest)
+    pure nothrow @nogc
+{
+    if (rest.length < zstdBlockMaxSize)
+        return rest.length;
+    Fingerprint past;
+    past.add(rest[0 .. splitChunk]);
+    for (size_t at = splitChunk; at < zstdBlockMaxSize; at += splitChunk)
+    {
+        Fingerprint next;
+        next.add(rest[at .. at + splitChunk]);
+        // Short histories are noisy, so they need a larger difference.
+        const threshold = splitThreshold + cast(uint)(4 * splitChunk / at) * 6;
+        if (past.distance(next) > threshold)
+            return at;
+        past.merge(next);
+    }
+    return zstdBlockMaxSize;
+}
+
+/// Distance that justifies a new block.
+private enum uint splitThreshold = 55;
 
 // ------------------------------------------------------------------ //
 // Frame
@@ -493,8 +649,9 @@ Result!size_t zstdEncodeFrameWithContext(ref ZstdEncContext ctx,
         windowLog = cast(uint) bsr(input.length - 1) + 1;
     if (windowLog < 10)
         windowLog = 10;
-    if (windowLog > zstdMaxEncoderWindowLog)
-        windowLog = zstdMaxEncoderWindowLog;
+    const maxWindowLog = levelParams(level).windowLog;
+    if (windowLog > maxWindowLog)
+        windowLog = maxWindowLog;
 
     ZstdFrameHeader h;
     h.windowSize = 1UL << windowLog;
@@ -508,6 +665,7 @@ Result!size_t zstdEncodeFrameWithContext(ref ZstdEncContext ctx,
 
     scope ZstdMatcher matcher;
     uint[3] rep = initialRep;
+    ctx.known.reset();
     if (!storeOnly && input.length >= 16)
     {
         ctx.ws.allocate();
@@ -518,11 +676,15 @@ Result!size_t zstdEncodeFrameWithContext(ref ZstdEncContext ctx,
     do
     {
         const rest = input.length - pos;
-        const len = rest > zstdBlockMaxSize ? zstdBlockMaxSize : rest;
+        const len = storeOnly
+            ? (rest > zstdBlockMaxSize ? zstdBlockMaxSize : rest)
+            : nextBlockLength(input[pos .. $]);
         const chunk = input[pos .. pos + len];
         const last = pos + len == input.length;
 
-        bool uniform = len > 3 && !storeOnly;
+        // zstd <= 1.4.3 rejects an RLE block that opens a frame of
+        // several blocks (see the upstream decompressor errata).
+        bool uniform = len > 3 && !storeOnly && (pos > 0 || last);
         if (uniform)
             foreach (b; chunk)
                 if (b != chunk[0])
@@ -546,7 +708,7 @@ Result!size_t zstdEncodeFrameWithContext(ref ZstdEncContext ctx,
         else if (!storeOnly && input.length >= 16 && len >= 16)
         {
             const snapshot = rep;
-            const cs = compressBlock(ctx.ws, matcher, pos, pos + len, rep);
+            const cs = compressBlock(ctx, matcher, pos, pos + len, rep);
             if (cs != 0 && cs < len)
             {
                 bh.type = ZstdBlockType.compressed;
@@ -555,6 +717,7 @@ Result!size_t zstdEncodeFrameWithContext(ref ZstdEncContext ctx,
                 out_ += zstdBlockHeaderSize;
                 output[out_ .. out_ + cs] = ctx.ws.blk[0 .. cs];
                 out_ += cs;
+                ctx.known = ctx.pending;
                 done = true;
             }
             else

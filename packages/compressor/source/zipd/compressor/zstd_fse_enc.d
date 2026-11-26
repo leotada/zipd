@@ -80,32 +80,37 @@ ErrorInfo normalizeCounts(scope const(uint)[] counts, uint symbolCount,
         norm[s] = cast(short) v;
         sum += v;
     }
-    while (sum > size)
+    // Hand out (or take back) the remaining slots one at a time, always
+    // where the coded size improves most (or suffers least). A symbol
+    // with `c` occurrences and `n` slots costs `c * log2(size / n)` bits.
+    // Products stay below 2^64: counts fit 32 bits and slots 10.
+    while (sum != size)
     {
+        const grow = sum < size;
         uint best = uint.max;
-        short bv = 1;
+        ulong bestNum = 0, bestDen = 1;
         foreach (s; 0 .. symbolCount)
-            if (norm[s] > bv)
+        {
+            const n = norm[s];
+            if (n == 0 || (!grow && n == 1))
+                continue;
+            // log2((n + 1) / n) is close to 2 / (2n + 1), and
+            // log2(n / (n - 1)) to 2 / (2n - 1), up to a constant.
+            const ulong num = counts[s];
+            const ulong den = grow ? 2 * n + 1 : 2 * n - 1;
+            const better = grow ? num * bestDen > bestNum * den
+                : num * bestDen < bestNum * den;
+            if (best == uint.max || better)
             {
-                bv = norm[s];
                 best = s;
+                bestNum = num;
+                bestDen = den;
             }
+        }
         if (best == uint.max)
             return ErrorInfo(ErrorKind.internal, "FSE normalization failed");
-        norm[best]--;
-        sum--;
-    }
-    if (sum < size)
-    {
-        uint best = 0;
-        short bv = 0;
-        foreach (s; 0 .. symbolCount)
-            if (norm[s] > bv)
-            {
-                bv = norm[s];
-                best = s;
-            }
-        norm[best] += cast(short)(size - sum);
+        norm[best] += grow ? 1 : -1;
+        sum += grow ? 1 : -1;
     }
     return noError;
 }

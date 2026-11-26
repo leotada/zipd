@@ -30,61 +30,67 @@ struct HuffmanEncTable
 private uint computeLengths(scope const(uint)[] cnt, ref ubyte[256] len)
     pure nothrow @nogc
 {
-    uint[512] w;
-    ushort[512] parent;
-    bool[512] dead;
     ubyte[256] sym;
-    uint total = 0;
+    uint present = 0;
     len[] = 0;
     foreach (s; 0 .. 256)
         if (cnt[s] != 0)
-        {
-            w[total] = cnt[s];
-            sym[total] = cast(ubyte) s;
-            total++;
-        }
-    const present = total;
+            sym[present++] = cast(ubyte) s;
     if (present < 2)
         return 0;
 
-    uint alive = present;
-    while (alive > 1)
-    {
-        uint a = uint.max, b = uint.max;
-        foreach (i; 0 .. total)
+    // Shell sort by count, then symbol: deterministic and allocation-free.
+    static immutable uint[6] gaps = [132, 57, 23, 10, 4, 1];
+    foreach (gap; gaps)
+        for (uint i = gap; i < present; i++)
         {
-            if (dead[i])
-                continue;
-            if (a == uint.max || w[i] < w[a])
+            const x = sym[i];
+            uint k = i;
+            while (k >= gap && (cnt[sym[k - gap]] > cnt[x]
+                || (cnt[sym[k - gap]] == cnt[x] && sym[k - gap] > x)))
             {
-                b = a;
-                a = i;
+                sym[k] = sym[k - gap];
+                k -= gap;
             }
-            else if (b == uint.max || w[i] < w[b])
-                b = i;
+            sym[k] = x;
         }
+
+    // Two queues: sorted leaves, and parents, which are created in
+    // ascending order of weight. Node ids: leaves first, then parents.
+    uint[511] w;
+    ushort[511] parent;
+    foreach (i; 0 .. present)
+        w[i] = cnt[sym[i]];
+    uint leaf = 0, node = present, total = present;
+    const nodes = 2 * present - 1;
+    uint take() pure nothrow @nogc @safe
+    {
+        if (leaf < present && (node >= total || w[leaf] <= w[node]))
+            return leaf++;
+        return node++;
+    }
+    while (total < nodes)
+    {
+        const a = take();
+        const b = take();
         w[total] = w[a] + w[b];
         parent[a] = cast(ushort) total;
         parent[b] = cast(ushort) total;
-        dead[a] = true;
-        dead[b] = true;
         total++;
-        alive--;
     }
-    const root = total - 1;
+
+    // Parents always have higher ids than their children.
+    ubyte[511] depth;
     uint maxLen = 0;
-    foreach (i; 0 .. present)
+    foreach_reverse (i; 0 .. nodes - 1)
     {
-        uint d = 0;
-        uint n = i;
-        while (n != root)
+        depth[i] = cast(ubyte)(depth[parent[i]] + 1);
+        if (i < present)
         {
-            n = parent[n];
-            d++;
+            len[sym[i]] = depth[i];
+            if (depth[i] > maxLen)
+                maxLen = depth[i];
         }
-        len[sym[i]] = cast(ubyte) d;
-        if (d > maxLen)
-            maxLen = d;
     }
     return maxLen;
 }
