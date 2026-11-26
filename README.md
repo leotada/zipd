@@ -152,6 +152,8 @@ keeps the threads and loses nothing.
 Not implemented yet: a radix match finder, BCJ/delta filters for
 executables, and reuse of tables across blocks.
 
+> **Update (ZPH v2):** `ZPH_V2_SPEC.md` is now implemented (4-state Forward-LSB tANS, bijective BCJ/Delta filters, table reuse, 2-stage deterministic RMF, intra-frame Sync Groups, and `SIDX` MT). See the official 100 MiB benchmark scenario in [`tools/zph-v2-bench100.sh`](tools/zph-v2-bench100.sh) and [`tools/zph-v2-bench100.md`](tools/zph-v2-bench100.md).
+
 ## Benchmarks: zipd vs Native C Tools (zstd, gzip, pigz)
 
 Benchmark script: `tools/compare-benchmark.sh` (128 MB deterministic corpus, AMD Ryzen 7 5700X 8-Core / 16 Threads, Linux 6.17).
