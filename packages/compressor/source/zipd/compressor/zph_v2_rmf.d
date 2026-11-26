@@ -223,7 +223,7 @@ private void refineRmfBucket(
 
         if (len <= 32 || d >= maxRadixDepth)
         {
-            immutable size_t leafScan = len <= 32 ? len : 12;
+            immutable size_t leafScan = len <= 12 ? len : 12;
             immutable size_t base = d >= 4 ? d : 4;
             foreach (i; 1 .. len)
             {
@@ -604,6 +604,7 @@ void collectV2BlockMatchesRmf(
 
     size_t total = 0;
     V2Match[128] tmp = void;
+    uint prevRunLen = 0;
 
     foreach (rel; 0 .. len)
     {
@@ -636,77 +637,104 @@ void collectV2BlockMatchesRmf(
             immutable uint h2 = data[pos] | (cast(uint) data[pos + 1] << 8);
             immutable uint c2 = head2[h2];
             head2[h2] = cast(uint) pos;
-            if (c2 != v2OptNoPos && c2 < pos && pos - c2 <= 2048
-                && pos - c2 <= window && data[c2] == data[pos]
-                && data[c2 + 1] == data[pos + 1])
-            {
-                immutable uint l2 = 2 + zphCommonLen(data, c2 + 2, pos + 2,
-                    searchLim - 2);
-                record(l2, cast(uint)(pos - c2));
-            }
 
-            // 2) 3-byte probe (near <= 65536)
-            if (searchLim >= 3 && pos + 3 <= data.length)
+            // Fast-skip inside long 1-byte RLE runs without walking chain4/RMF
+            if (prevRunLen >= searchLim && searchLim >= 4 && c2 == cast(uint)(pos - 1)
+                && pos > blockStart && (rmfTable[pos] >> v2RmfLenShift) == 14
+                && (rmfTable[pos] & v2RmfPosMask) == cast(uint)(pos - 1))
             {
-                immutable uint v3 = data[pos] | (cast(uint) data[pos + 1] << 8)
-                    | (cast(uint) data[pos + 2] << 16);
-                immutable uint h3 = ((v3 << 8) * 2654435761u) >> 16;
-                immutable uint c3 = head3[h3];
-                head3[h3] = cast(uint) pos;
-                if (c3 != v2OptNoPos && c3 < pos && pos - c3 <= 65_536
-                    && pos - c3 <= window && data[c3] == data[pos]
-                    && data[c3 + 1] == data[pos + 1]
-                    && data[c3 + 2] == data[pos + 2])
+                if (pos + 3 <= data.length)
                 {
-                    immutable uint l3 = 3 + zphCommonLen(data, c3 + 3, pos + 3,
-                        searchLim - 3);
-                    record(l3, cast(uint)(pos - c3));
+                    immutable uint v3 = data[pos] | (cast(uint) data[pos + 1] << 8)
+                        | (cast(uint) data[pos + 2] << 16);
+                    head3[((v3 << 8) * 2654435761u) >> 16] = cast(uint) pos;
                 }
-            }
-
-            // 3) 4-byte near hash chain (dist <= 262144)
-            if (searchLim >= 4 && pos + 4 <= data.length)
-            {
-                immutable uint h4 = (load32LE(data, pos) * 2654435761u) >> 16;
-                uint cur4 = head4[h4];
-                chain4[pos & 0x3FFFFu] = cur4;
-                head4[h4] = cast(uint) pos;
-
-                uint cSteps = chain4Steps;
-                immutable uint lim4 = cast(uint) searchLim;
-                while (cur4 != v2OptNoPos && cur4 < pos
-                    && pos - cur4 <= 262_144 && pos - cur4 <= window
-                    && cSteps-- > 0)
+                if (pos + 4 <= data.length)
                 {
-                    if (load32LE(data, cur4) == load32LE(data, pos))
-                    {
-                        immutable uint l4 = 4 + zphCommonLen(data, cur4 + 4,
-                            pos + 4, lim4 - 4);
-                        record(l4, cast(uint)(pos - cur4));
-                        if (l4 >= lim4)
-                            break;
-                    }
-                    cur4 = chain4[cur4 & 0x3FFFFu];
+                    immutable uint h4 = (load32LE(data, pos) * 2654435761u) >> 16;
+                    chain4[pos & 0x3FFFFu] = head4[h4];
+                    head4[h4] = cast(uint) pos;
+                }
+                immutable uint runL = cast(uint) searchLim;
+                tmp[0] = V2Match(runL, 1);
+                n = 1;
+                prevRunLen = runL - 1;
+            }
+            else
+            {
+                if (c2 != v2OptNoPos && c2 < pos && pos - c2 <= 2048
+                    && pos - c2 <= window && data[c2] == data[pos]
+                    && data[c2 + 1] == data[pos + 1])
+                {
+                    immutable uint l2 = 2 + zphCommonLen(data, c2 + 2, pos + 2,
+                        searchLim - 2);
+                    record(l2, cast(uint)(pos - c2));
                 }
 
-                // 4) Compact RMF link walk across full window
-                if (maxLen < lim4)
+                // 2) 3-byte probe (near <= 65536)
+                if (searchLim >= 3 && pos + 3 <= data.length)
                 {
-                    uint rEnt = rmfTable[pos];
-                    uint rSteps = rmfSteps;
-                    while (rEnt != v2RmfNoLink && rSteps-- > 0)
+                    immutable uint v3 = data[pos] | (cast(uint) data[pos + 1] << 8)
+                        | (cast(uint) data[pos + 2] << 16);
+                    immutable uint h3 = ((v3 << 8) * 2654435761u) >> 16;
+                    immutable uint c3 = head3[h3];
+                    head3[h3] = cast(uint) pos;
+                    if (c3 != v2OptNoPos && c3 < pos && pos - c3 <= 65_536
+                        && pos - c3 <= window && data[c3] == data[pos]
+                        && data[c3 + 1] == data[pos + 1]
+                        && data[c3 + 2] == data[pos + 2])
                     {
-                        immutable uint prev = rEnt & v2RmfPosMask;
-                        if (prev >= pos || pos - prev > window)
-                            break;
-                        immutable uint lr = 4 + zphCommonLen(data, prev + 4,
-                            pos + 4, lim4 - 4);
-                        record(lr, cast(uint)(pos - prev));
-                        if (lr >= lim4)
-                            break;
-                        rEnt = rmfTable[prev];
+                        immutable uint l3 = 3 + zphCommonLen(data, c3 + 3, pos + 3,
+                            searchLim - 3);
+                        record(l3, cast(uint)(pos - c3));
                     }
                 }
+
+                // 3) 4-byte near hash chain (dist <= 262144)
+                if (searchLim >= 4 && pos + 4 <= data.length)
+                {
+                    immutable uint h4 = (load32LE(data, pos) * 2654435761u) >> 16;
+                    uint cur4 = head4[h4];
+                    chain4[pos & 0x3FFFFu] = cur4;
+                    head4[h4] = cast(uint) pos;
+
+                    uint cSteps = chain4Steps;
+                    immutable uint lim4 = cast(uint) searchLim;
+                    while (cur4 != v2OptNoPos && cur4 < pos
+                        && pos - cur4 <= 262_144 && pos - cur4 <= window
+                        && cSteps-- > 0)
+                    {
+                        if (load32LE(data, cur4) == load32LE(data, pos))
+                        {
+                            immutable uint l4 = 4 + zphCommonLen(data, cur4 + 4,
+                                pos + 4, lim4 - 4);
+                            record(l4, cast(uint)(pos - cur4));
+                            if (l4 >= lim4)
+                                break;
+                        }
+                        cur4 = chain4[cur4 & 0x3FFFFu];
+                    }
+
+                    // 4) Compact RMF link walk across full window
+                    if (maxLen < lim4)
+                    {
+                        uint rEnt = rmfTable[pos];
+                        uint rSteps = rmfSteps;
+                        while (rEnt != v2RmfNoLink && rSteps-- > 0)
+                        {
+                            immutable uint prev = rEnt & v2RmfPosMask;
+                            if (prev >= pos || pos - prev > window)
+                                break;
+                            immutable uint lr = 4 + zphCommonLen(data, prev + 4,
+                                pos + 4, lim4 - 4);
+                            record(lr, cast(uint)(pos - prev));
+                            if (lr >= lim4)
+                                break;
+                            rEnt = rmfTable[prev];
+                        }
+                    }
+                }
+                prevRunLen = (n > 0 && tmp[n - 1].dist == 1) ? tmp[n - 1].len : 0;
             }
         }
 

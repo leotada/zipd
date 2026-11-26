@@ -43,6 +43,7 @@ private uint hash3(scope const(ubyte)[] d, size_t p, uint bits)
 
 private ulong load64(scope const(ubyte)[] d, size_t p) pure nothrow @nogc
 {
+    pragma(inline, true);
     const ubyte[8] b = d[p .. p + 8];
     return b[0] | (cast(ulong) b[1] << 8) | (cast(ulong) b[2] << 16)
         | (cast(ulong) b[3] << 24) | (cast(ulong) b[4] << 32)
@@ -55,6 +56,7 @@ private ulong load64(scope const(ubyte)[] d, size_t p) pure nothrow @nogc
 uint zphCommonLen(scope const(ubyte)[] d, size_t a, size_t b, size_t limit)
     pure nothrow @nogc
 {
+    pragma(inline, true);
     import core.bitop : bsf;
 
     size_t k = 0;

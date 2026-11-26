@@ -16,6 +16,7 @@ module zipd.compressor.zph_v2_enc;
 import zipd.compressor.errors : ErrorInfo, ErrorKind, Result, failure, noError,
     success;
 import zipd.compressor.xxhash : xxh64;
+import zipd.compressor.zph_ans : log2Price;
 import zipd.compressor.zph_extrabits : ExtraBitsWriter;
 import zipd.compressor.zph_format : putVarint, zphMagic;
 import zipd.compressor.zph_match : zphCommonLen, zphNoPos;
@@ -475,6 +476,9 @@ private size_t parseV2LazyBlock(
     scope uint[] chain = st.chain[0 .. size_t(1) << cfg.chainLog];
     scope uint[] head2 = cfg.useHead2 ? st.head2[0 .. 65_536] : null;
 
+    immutable uint skipThresh = cfg.lazySteps == 0 ? 192
+        : (cfg.lazySteps == 1 ? 256 : 512);
+
     size_t nSeq = 0;
     size_t pos = bs;
     size_t anchor = bs;
@@ -515,7 +519,19 @@ private size_t parseV2LazyBlock(
         v2UpdateReps(outReps, litLen, ofC, ofx);
 
         st.seqs[nSeq++] = EncSeq(litLen, cur.len, cur.off);
-        pos += cur.len;
+        immutable size_t mEnd = pos + cur.len;
+        if (cur.len > skipThresh)
+        {
+            insertHashUpTo(data, hashNext, pos + 1, head, chain, head2,
+                cfg.hashLog, chainMask);
+            if (mEnd > pos + 3)
+            {
+                hashNext = mEnd - 2;
+                insertHashUpTo(data, hashNext, mEnd, head, chain, head2,
+                    cfg.hashLog, chainMask);
+            }
+        }
+        pos = mEnd;
         anchor = pos;
     }
 
@@ -806,6 +822,24 @@ private struct LitContPlan
     ulong totalCost = ulong.max;
 }
 
+private ulong shannonFastCost(scope const(uint)[] counts, uint maxSymbols)
+    pure nothrow @nogc
+{
+    ulong total = 0;
+    foreach (c; counts[0 .. maxSymbols])
+        total += c;
+    if (total == 0)
+        return 0;
+    immutable ulong full = log2Price(total);
+    ulong cost = 0;
+    foreach (c; counts[0 .. maxSymbols])
+    {
+        if (c > 0)
+            cost += cast(ulong) c * (full - log2Price(c));
+    }
+    return cost;
+}
+
 private void planContLiterals(
     ref ZphV2EncState st,
     scope const(ubyte)[] vals,
@@ -919,6 +953,7 @@ private void planContLiterals(
             return;
 
         uint maxPres = 0;
+        uint sumPres = 0;
         uint globalMax = 0;
         foreach (t; 0 .. numTables)
         {
@@ -932,11 +967,14 @@ private void planContLiterals(
                         globalMax = s;
                 }
             }
+            sumPres += pr;
             if (pr > maxPres)
                 maxPres = pr;
         }
         immutable uint maxAllowed = zphMaxLogForTables(numTables);
-        immutable uint pLog = chooseTableLog(maxAllowed, m, globalMax, maxPres);
+        immutable uint pLog = fastMode
+            ? zphMinLog
+            : chooseTableLog(maxAllowed, m, globalMax, maxPres);
 
         ushort[256][8] tmpNorm;
         ubyte tmpMask = 0;
@@ -944,7 +982,21 @@ private void planContLiterals(
         ulong hdrBytes = 0;
         ulong symCost = 0;
 
-        if (numTables == 1)
+        if (fastMode)
+        {
+            if (numTables == 1)
+            {
+                hdrBytes = 4 + (maxPres + 1) / 2;
+                symCost = shannonFastCost(tblCounts[0][], 256);
+            }
+            else
+            {
+                hdrBytes = numTables * 5 + 2 + sumPres / 2;
+                foreach (t; 0 .. numTables)
+                    symCost += shannonFastCost(tblCounts[t][], 256);
+            }
+        }
+        else if (numTables == 1)
         {
             bool rle0 = false;
             ubyte rs0 = 0;
@@ -998,7 +1050,8 @@ private void planContLiterals(
                 best.probLog = pLog;
                 best.rleMask = tmpMask;
                 best.rleSyms = tmpSyms;
-                best.norm[0 .. numTables] = tmpNorm[0 .. numTables];
+                if (!fastMode)
+                    best.norm[0 .. numTables] = tmpNorm[0 .. numTables];
                 best.totalCost = totCost;
             }
         }
@@ -1456,25 +1509,39 @@ private void planV2LiteralsSection(
                 }
                 if (fPres >= 2 && fCod != ZphV2LitCoding.repeat)
                 {
-                    immutable uint pl = chooseTableLog(zphMaxLog, nf, fMax, fPres);
-                    ushort[256] fn;
-                    bool dummyR = false;
-                    ubyte dummyRs = 0;
-                    if (buildNormForBucket(fc[], 256, pl, fn[], dummyR, dummyRs).ok
-                        && !dummyR)
+                    if (fastMode)
                     {
-                        ensureSlice(st.descBuf, 4096);
-                        auto fd = writeTableDesc(fn[], 256, pl, st.descBuf);
-                        if (fd.ok)
+                        immutable ulong tc = (4 + (fPres + 1) / 2) * 8 * zphPriceOne
+                            + shannonFastCost(fc[], 256);
+                        if (tc < fCost)
                         {
-                            immutable ulong tc = (fd.value + 3) * 8 * zphPriceOne
-                                + tableCodedCost(fc[], 256, fn[], pl);
-                            if (tc < fCost || opts.forceLitCoding == ZphV2LitCoding.tans)
+                            fCod = ZphV2LitCoding.tans;
+                            fLog = zphMinLog;
+                            fCost = tc;
+                        }
+                    }
+                    else
+                    {
+                        immutable uint pl = chooseTableLog(zphMaxLog, nf, fMax, fPres);
+                        ushort[256] fn;
+                        bool dummyR = false;
+                        ubyte dummyRs = 0;
+                        if (buildNormForBucket(fc[], 256, pl, fn[], dummyR, dummyRs).ok
+                            && !dummyR)
+                        {
+                            ensureSlice(st.descBuf, 4096);
+                            auto fd = writeTableDesc(fn[], 256, pl, st.descBuf);
+                            if (fd.ok)
                             {
-                                fCod = ZphV2LitCoding.tans;
-                                fLog = pl;
-                                fNorm[] = fn[];
-                                fCost = tc;
+                                immutable ulong tc = (fd.value + 3) * 8 * zphPriceOne
+                                    + tableCodedCost(fc[], 256, fn[], pl);
+                                if (tc < fCost || opts.forceLitCoding == ZphV2LitCoding.tans)
+                                {
+                                    fCod = ZphV2LitCoding.tans;
+                                    fLog = pl;
+                                    fNorm[] = fn[];
+                                    fCost = tc;
+                                }
                             }
                         }
                     }
@@ -1652,7 +1719,8 @@ private SeqFamilyPlan planSeqFamily(
     bool allowCtxFlag,
     int forceCtxFlag,
     int forceRepeatFlag,
-    ref const(SeqSavedTable) saved) pure nothrow
+    ref const(SeqSavedTable) saved,
+    bool fastMode = false) pure nothrow
 {
     SeqFamilyPlan best;
     immutable size_t n = syms.length;
@@ -1761,6 +1829,7 @@ private SeqFamilyPlan planSeqFamily(
             continue;
 
         uint maxPres = 0;
+        uint sumPres = 0;
         uint gMax = 0;
         foreach (t; 0 .. nt)
         {
@@ -1774,17 +1843,34 @@ private SeqFamilyPlan planSeqFamily(
                         gMax = s;
                 }
             }
+            sumPres += pr;
             if (pr > maxPres)
                 maxPres = pr;
         }
-        immutable uint pLog = chooseTableLog(zphMaxLogForTables(nt), n, gMax, maxPres);
+        immutable uint pLog = fastMode
+            ? zphMinLog
+            : chooseTableLog(zphMaxLogForTables(nt), n, gMax, maxPres);
         ushort[256][4] norms;
         ubyte rMask = 0;
         ubyte[8] rSyms = 0;
         ulong hdrCost = 0;
         ulong codCost = 0;
 
-        if (nt == 1)
+        if (fastMode)
+        {
+            if (nt == 1)
+            {
+                hdrCost = (4 + (sPres + 1) / 2) * 8 * zphPriceOne;
+                codCost = shannonFastCost(counts[0][], maxSymbols);
+            }
+            else
+            {
+                hdrCost = (nt * 5 + 2 + sumPres / 2) * 8 * zphPriceOne;
+                foreach (t; 0 .. nt)
+                    codCost += shannonFastCost(counts[t][], maxSymbols);
+            }
+        }
+        else if (nt == 1)
         {
             bool isR = false;
             ubyte rs = 0;
@@ -1837,7 +1923,8 @@ private SeqFamilyPlan planSeqFamily(
             best.probLog = pLog;
             best.rleMask = rMask;
             best.rleSyms = rSyms;
-            best.norm[0 .. nt] = norms[0 .. nt];
+            if (!fastMode)
+                best.norm[0 .. nt] = norms[0 .. nt];
             best.cost = hdrCost + codCost;
         }
     }
@@ -1932,7 +2019,8 @@ private void planV2SequencesSection(
     scope const(EncSeq)[] seqs,
     uint[7] reps,
     ZphV2EncOptions opts,
-    out SeqSectionPlan ssp) pure nothrow
+    out SeqSectionPlan ssp,
+    bool fastMode = false) pure nothrow
 {
     ssp = SeqSectionPlan.init;
     immutable size_t nSeq = seqs.length;
@@ -1966,19 +2054,19 @@ private void planV2SequencesSection(
 
     ensureSlice(st.ctxScratch, nSeq);
     ssp.llPlan = planSeqFamily(st, st.llCodes[0 .. nSeq], null, zphV2LenSymbols,
-        1, false, 0, opts.forceSeqRepeat, st.saved.llSaved);
+        1, false, 0, opts.forceSeqRepeat, st.saved.llSaved, fastMode);
 
     foreach (i; 0 .. nSeq)
         st.ctxScratch[i] = st.llCodes[i] == 0 ? 0 : 1;
     ssp.mlPlan = planSeqFamily(st, st.mlCodes[0 .. nSeq],
         st.ctxScratch[0 .. nSeq], zphV2MlSymbols, 2, true, opts.forceMlCtx,
-        opts.forceSeqRepeat, st.saved.mlSaved);
+        opts.forceSeqRepeat, st.saved.mlSaved, fastMode);
 
     foreach (i; 0 .. nSeq)
         st.ctxScratch[i] = cast(ubyte) v2OfBucket(st.mlCodes[i]);
     ssp.ofPlan = planSeqFamily(st, st.ofCodes[0 .. nSeq],
         st.ctxScratch[0 .. nSeq], zphV2OffSymbols, 4, true, opts.forceOfCtx,
-        opts.forceSeqRepeat, st.saved.ofSaved);
+        opts.forceSeqRepeat, st.saved.ofSaved, fastMode);
 
     ZphV2AlignMode alMode = ZphV2AlignMode.off;
     ubyte alRle = 0;
@@ -2009,7 +2097,8 @@ private void planV2SequencesSection(
         {
             alPlan = planSeqFamily(st, st.alNibbles[0 .. nAlign], null,
                 zphV2AlignSymbols, 1, false, 0,
-                opts.forceAlign == 3 ? 1 : opts.forceSeqRepeat, st.saved.alSaved);
+                opts.forceAlign == 3 ? 1 : opts.forceSeqRepeat,
+                st.saved.alSaved, fastMode);
             if (alPlan.cost < offAlCost || opts.forceAlign > 0)
             {
                 if (alPlan.mode == ZphV2SeqMode.rle)
@@ -2213,7 +2302,7 @@ private void analyzeV2BlockCost(
     planV2LiteralsSection(st, nLit, seqs.length, opts, lsp, fastMode);
 
     SeqSectionPlan ssp;
-    planV2SequencesSection(st, seqs, startReps, opts, ssp);
+    planV2SequencesSection(st, seqs, startReps, opts, ssp, fastMode);
 
     bStats.transform = lsp.chosenTr;
     bStats.context = lsp.chosenCont.context;
@@ -2326,6 +2415,8 @@ package struct V2GroupPlan
     V2BlockSpan[] spans;
     V2BlockClass[] kinds;
     ubyte[] rleBytes;
+    bool hasFilter;
+    ubyte[] filteredGroup;
 }
 
 package V2GroupPlan prepareV2SyncGroup(
@@ -2370,7 +2461,8 @@ package V2GroupPlan prepareV2SyncGroup(
                 gp.kinds[idx] = V2BlockClass.fastRaw;
                 ++idx;
             }
-            lzOut[gStart .. gEnd] = input[gStart .. gEnd];
+            if (lzOut.length > 0)
+                lzOut[gStart .. gEnd] = input[gStart .. gEnd];
             return gp;
         }
     }
@@ -2380,11 +2472,39 @@ package V2GroupPlan prepareV2SyncGroup(
     gp.kinds = new V2BlockClass[gp.spans.length];
     gp.rleBytes = new ubyte[gp.spans.length];
 
+    bool anyFilter = false;
+    foreach (sp; gp.spans)
+    {
+        if (sp.filter != ZphV2Filter.none)
+        {
+            anyFilter = true;
+            break;
+        }
+    }
+    gp.hasFilter = anyFilter;
+    if (lzOut.length == 0 && anyFilter)
+        gp.filteredGroup = new ubyte[gEnd - gStart];
+
     foreach (bi, sp; gp.spans)
     {
-        applyV2FilterEncode(sp.filter, input[sp.start .. sp.end],
-            lzOut[sp.start .. sp.end], sp.start);
-        scope const(ubyte)[] lzBlk = lzOut[sp.start .. sp.end];
+        scope const(ubyte)[] lzBlk;
+        if (lzOut.length > 0)
+        {
+            applyV2FilterEncode(sp.filter, input[sp.start .. sp.end],
+                lzOut[sp.start .. sp.end], sp.start);
+            lzBlk = lzOut[sp.start .. sp.end];
+        }
+        else if (anyFilter)
+        {
+            ubyte[] dstBlk = gp.filteredGroup[sp.start - gStart .. sp.end - gStart];
+            applyV2FilterEncode(sp.filter, input[sp.start .. sp.end],
+                dstBlk, sp.start);
+            lzBlk = dstBlk;
+        }
+        else
+        {
+            lzBlk = input[sp.start .. sp.end];
+        }
 
         bool isConst = true;
         immutable ubyte b0 = lzBlk[0];
@@ -2558,7 +2678,7 @@ package Result!size_t encodeV2SyncGroupBlocks(
                     V2BlockStats curSt;
                     ulong curCost = 0;
                     analyzeV2BlockCost(st, lzAll, bs, be, st.seqs[0 .. ns],
-                        st.reps, opts, curSt, curCost, true);
+                        st.reps, opts, curSt, curCost, false);
 
                     if (curCost < bestPassCost)
                     {
@@ -2707,8 +2827,7 @@ Result!size_t zphV2EncodeFrame(
         immutable size_t groupCap = effSync > 0 ? effSync : input.length;
         immutable size_t numGroups = (input.length + groupCap - 1) / groupCap;
         auto groups = new V2GroupPlan[numGroups];
-        ensureSlice(st.lzInput, input.length);
-        ubyte[] lzAll = st.lzInput[0 .. input.length];
+        bool anyFilter = false;
 
         V2BlockSpan[] activeSpans;
         foreach (gi; 0 .. numGroups)
@@ -2718,7 +2837,9 @@ Result!size_t zphV2EncodeFrame(
                 ? gStart + groupCap
                 : input.length;
             groups[gi] = prepareV2SyncGroup(input, gStart, gEnd, blockCap,
-                cfg.enableSplit && !opts.disableBlockSplit, opts, lzAll);
+                cfg.enableSplit && !opts.disableBlockSplit, opts, null);
+            if (groups[gi].hasFilter)
+                anyFilter = true;
             if (cfg.parser != V2ParserKind.lazy_)
             {
                 foreach (bi, kind; groups[gi].kinds)
@@ -2729,13 +2850,33 @@ Result!size_t zphV2EncodeFrame(
             }
         }
 
+        scope const(ubyte)[] lzAll = input;
+        if (anyFilter || (cfg.parser != V2ParserKind.lazy_ && activeSpans.length > 0))
+        {
+            ensureSlice(st.lzInput, input.length);
+            ubyte[] lzMut = st.lzInput[0 .. input.length];
+            foreach (ref gp; groups)
+            {
+                if (gp.hasFilter)
+                {
+                    lzMut[gp.gStart .. gp.gEnd] = gp.filteredGroup[];
+                    gp.filteredGroup = null;
+                }
+                else
+                {
+                    lzMut[gp.gStart .. gp.gEnd] = input[gp.gStart .. gp.gEnd];
+                }
+            }
+            lzAll = lzMut;
+        }
+
         uint[] rmfTable;
         if (cfg.parser != V2ParserKind.lazy_ && activeSpans.length > 0)
         {
             ensureSlice(st.son, input.length);
             rmfTable = st.son[0 .. input.length];
-            buildV2Rmf(lzAll, activeSpans, rmfTable, window, cfg.rmfDepth,
-                cfg.niceLen, 1);
+            buildV2Rmf(st.lzInput[0 .. input.length], activeSpans, rmfTable,
+                window, cfg.rmfDepth, cfg.niceLen, 1);
         }
 
         foreach (gi; 0 .. numGroups)

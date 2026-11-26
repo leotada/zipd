@@ -718,6 +718,7 @@ struct V2Prices
         uint rep0,
         bool isFirstAfterMatch) const pure nothrow @nogc
     {
+        pragma(inline, true);
         immutable ubyte b = data[p];
         immutable ubyte refB = rep0 <= p ? data[p - rep0] : 0;
         if (transform == ZphV2LitTransform.subFirst && isFirstAfterMatch)
@@ -760,6 +761,7 @@ struct V2OptWorkspace
     uint[7][2][] expandedReps;
     uint[] edgePos;
     ubyte[] edgeSlot;
+    uint[] litCostCache;
 }
 
 enum size_t v2OptSegCap = 2048;
@@ -808,6 +810,7 @@ private void materializeReps(
     ref const(uint[7]) parentReps,
     out uint[7] outR) pure nothrow @nogc
 {
+    pragma(inline, true);
     outR = parentReps;
     if (sl.mlen == 0)
         return;
@@ -861,6 +864,33 @@ size_t optimalParseV2(
     }
     if (seqs.length < blkLen / 2 + 8)
         seqs = new V2EncSeq[blkLen / 2 + 8];
+
+    immutable bool useLitCache = (pr.transform == ZphV2LitTransform.none)
+        && (pr.context != ZphV2LitContext.inlineRef);
+    if (useLitCache)
+    {
+        if (ws.litCostCache.length < blkLen)
+            ws.litCostCache = new uint[blkLen];
+        if (pr.context == ZphV2LitContext.order0)
+        {
+            foreach (k; 0 .. blkLen)
+                ws.litCostCache[k] = pr.contLit[0][data[bs + k]];
+        }
+        else if (pr.context == ZphV2LitContext.pos4)
+        {
+            foreach (k; 0 .. blkLen)
+                ws.litCostCache[k] = pr.contLit[(bs + k) & 3][data[bs + k]];
+        }
+        else
+        {
+            foreach (k; 0 .. blkLen)
+            {
+                immutable size_t p = bs + k;
+                immutable ubyte prev = p > 0 ? data[p - 1] : 0;
+                ws.litCostCache[k] = pr.contLit[pr.ctxMap[prev]][data[p]];
+            }
+        }
+    }
 
     void appendSeq(ref size_t nSeq, V2EncSeq s)
     {
@@ -920,6 +950,7 @@ size_t optimalParseV2(
             ubyte ofC,
             uint rep0Hint)
         {
+            pragma(inline, true);
             if (j <= lastInit)
             {
                 if (!twoArrival)
@@ -988,9 +1019,11 @@ size_t optimalParseV2(
                 // 1. Literal step (i -> i + 1)
                 {
                     immutable bool isFirst = (node.litLen == 0) && node.hadMatch;
+                    immutable uint lSym = useLitCache
+                        ? ws.litCostCache[cur - bs]
+                        : pr.literalPrice(data, cur, curReps[0], isFirst);
                     immutable uint lCost = pr.litLenPrice(node.litLen + 1)
-                        - pr.litLenPrice(node.litLen)
-                        + pr.literalPrice(data, cur, curReps[0], isFirst);
+                        - pr.litLenPrice(node.litLen) + lSym;
                     relax(i + 1, node.price + lCost, i, sIdx, false,
                         node.hadMatch, node.litLen + 1, 0, 0, 0, 0, curReps[0]);
                 }
@@ -1087,7 +1120,7 @@ size_t optimalParseV2(
                     foreach (uint l; minL .. limL + 1)
                     {
                         immutable uint tot = lit0Base + pr.mlPrice(litNz, l)
-                            + pr.ofPrice(k, 0, v2BucketByLen[l]);
+                            + pr.of[v2BucketByLen[l]][k];
                         relax(i + l, tot, i, sIdx, litNz, true, 0, l, 0, d, k, d);
                         if (l == len)
                             probeCompound(cur, l, d, k, tot);
@@ -1117,7 +1150,7 @@ size_t optimalParseV2(
                 // 3. Tree matches
                 const ms = mList[mStart[cur - bs] .. mStart[cur - bs + 1]];
                 uint prevL = 1;
-                foreach (m; ms)
+                foreach (mi, m; ms)
                 {
                     immutable uint len = m.len < maxLen ? m.len : cast(uint) maxLen;
                     if (len <= prevL || m.dist == 0 || m.dist > maxHist)
@@ -1148,16 +1181,23 @@ size_t optimalParseV2(
                         break;
                     }
 
+                    immutable bool probeTree = sIdx == 0;
                     immutable uint capTreeL = len < 24u ? len : 24u;
+                    immutable uint ofExtraP = ofC < 7 ? 0u
+                        : ((v2OffBitsTable[ofC] < 4)
+                            ? v2OffBitsTable[ofC] * zphPriceOne
+                            : (v2OffBitsTable[ofC] - 4u) * zphPriceOne
+                                + pr.al[ofx & 15u]);
+                    immutable uint lit0Extra = lit0Base + ofExtraP;
                     if (prevL < capTreeL)
                     {
                         foreach (uint l; prevL + 1 .. capTreeL + 1)
                         {
-                            immutable uint tot = lit0Base + pr.mlPrice(litNz, l)
-                                + pr.ofPrice(ofC, ofx, v2BucketByLen[l]);
+                            immutable uint tot = lit0Extra + pr.mlPrice(litNz, l)
+                                + pr.of[v2BucketByLen[l]][ofC];
                             relax(i + l, tot, i, sIdx, litNz, true, 0, l, 0,
                                 m.dist, ofC, m.dist);
-                            if (l == len)
+                            if (probeTree && l == len)
                                 probeCompound(cur, l, m.dist, ofC, tot);
                         }
                     }
@@ -1166,11 +1206,12 @@ size_t optimalParseV2(
                         immutable uint mb = len <= v2MlFastMax
                             ? v2BucketByLen[len]
                             : v2OfBucket(v2MlCodeOf(len - 1));
-                        immutable uint tot = lit0Base + pr.mlPrice(litNz, len)
-                            + pr.ofPrice(ofC, ofx, mb);
+                        immutable uint tot = lit0Extra + pr.mlPrice(litNz, len)
+                            + pr.of[mb][ofC];
                         relax(i + len, tot, i, sIdx, litNz, true, 0, len, 0,
                             m.dist, ofC, m.dist);
-                        probeCompound(cur, len, m.dist, ofC, tot);
+                        if (probeTree)
+                            probeCompound(cur, len, m.dist, ofC, tot);
                     }
                     prevL = len;
                 }
