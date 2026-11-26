@@ -110,6 +110,8 @@ int runInfo(Options o) @safe
     import zipd.compressor.gzip : parseGzipHeader;
     import zipd.compressor.zstd_dec : zstdInspect;
     import zipd.compressor.zstd_frame : isZstdMagic;
+    import zipd.compressor.zph_dec : zphInspect;
+    import zipd.compressor.zph_format : isZphMagic;
 
     ubyte[] bytes;
     try
@@ -118,6 +120,17 @@ int runInfo(Options o) @safe
     {
         safeError("cannot read input");
         return exitIo;
+    }
+    if (isZphMagic(bytes))
+    {
+        auto zi = zphInspect(bytes);
+        if (!zi.ok)
+            return fail(zi.error);
+        const z = zi.value;
+        safeFmt("zph: frames=%s blocks=%s (raw=%s rle=%s) window=%s content=%s checksums=%s",
+            z.frames, z.blocks, z.rawBlocks, z.rleBlocks,
+            1UL << z.maxWindowLog, z.contentSize, z.checksums);
+        return exitOk;
     }
     if (isZstdMagic(bytes))
     {

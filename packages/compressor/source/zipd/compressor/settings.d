@@ -14,6 +14,8 @@ enum CodecId : ubyte
     lzma2   = 2,
     /// Zstandard (RFC 8878).
     zstd    = 3,
+    /// ZPH, this project's hybrid format (`ZPH_FORMAT.md`).
+    zph     = 4,
 }
 
 /// Output framing for a compressed stream.
@@ -27,6 +29,8 @@ enum ContainerKind : ubyte
     zlib       = 3,
     /// Zstandard frames (RFC 8878).
     zstd       = 4,
+    /// ZPH frames.
+    zph        = 5,
 }
 
 /// Compression mode.
@@ -78,11 +82,15 @@ import zipd.compressor.errors : Result, ErrorKind, success, failure;
 
 Result!CompressionSettings normalize(CompressionSettings s) pure nothrow @nogc @safe
 {
-    // The codec and container selectors are linked for ZSTD.
+    // The codec and container selectors are linked for ZSTD and ZPH.
     if (s.codec == CodecId.zstd)
         s.container = ContainerKind.zstd;
+    else if (s.codec == CodecId.zph)
+        s.container = ContainerKind.zph;
     else if (s.container == ContainerKind.zstd)
         s.codec = CodecId.zstd;
+    else if (s.container == ContainerKind.zph)
+        s.codec = CodecId.zph;
     if (s.level < 1 || s.level > 9)
         return failure!CompressionSettings(ErrorKind.invalidArgs,
             "level must be in 1..9");

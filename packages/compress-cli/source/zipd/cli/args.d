@@ -102,13 +102,17 @@ Result!Options parseArgs(scope string[] argv) @safe
                         o.settings.codec = CodecId.zstd;
                         o.settings.container = ContainerKind.zstd;
                         break;
+                    case "zph":
+                        o.settings.codec = CodecId.zph;
+                        o.settings.container = ContainerKind.zph;
+                        break;
                     case "deflate": case "gzip":
                         o.settings.codec = CodecId.deflate;
                         o.settings.container = ContainerKind.gzip;
                         break;
                     default:
                         return failure!Options(ErrorKind.invalidArgs,
-                            "unknown codec (expected deflate, gzip or zstd)");
+                            "unknown codec (expected deflate, gzip, zstd or zph)");
                 }
                 o.explicitCodec = true;
                 break;
@@ -171,12 +175,22 @@ Result!Options parseArgs(scope string[] argv) @safe
                 "missing -o <output> (or pass --stdout)");
     }
 
-    // A `.zst` output name selects ZSTD unless --codec was given.
+    // A `.zst` or `.zph` output name selects its codec unless --codec
+    // was given.
     if (o.command == Command.compress && !o.explicitCodec
-        && o.output.length > 4 && o.output[$ - 4 .. $] == ".zst")
+        && o.output.length > 4)
     {
-        o.settings.codec = CodecId.zstd;
-        o.settings.container = ContainerKind.zstd;
+        const ext = o.output[$ - 4 .. $];
+        if (ext == ".zst")
+        {
+            o.settings.codec = CodecId.zstd;
+            o.settings.container = ContainerKind.zstd;
+        }
+        else if (ext == ".zph")
+        {
+            o.settings.codec = CodecId.zph;
+            o.settings.container = ContainerKind.zph;
+        }
     }
 
     if (!explicitLevel && o.settings.codec == CodecId.zstd)
@@ -259,7 +273,7 @@ private Result!size_t parseSize(scope string s) pure nothrow @nogc @safe
 }
 
 enum string helpText =
-"zipd - safe high-level D compressor (gzip and zstd)
+"zipd - safe high-level D compressor (gzip, zstd and zph)
 
 Usage:
   zipd compress   <input> -o <output> [options]
@@ -268,10 +282,13 @@ Usage:
   zipd info       <input>
 
 Options:
-  --level N         Compression level 1..9 (default 6 gzip, 3 zstd; ignored with --store)
+  --level N         Compression level 1..9 (default 6 gzip and zph, 3 zstd;
+                    ignored with --store)
   --threads N       Worker count 0..128, 0 = auto (default)
   --chunk-size SIZE Independent block size, e.g. 256k, 1m, 4m
-  --codec NAME      deflate (gzip, default) or zstd; .zst output implies zstd
+  --codec NAME      deflate (gzip, default), zstd, or zph (experimental
+                    hybrid format, see ZPH_FORMAT.md); a .zst or .zph
+                    output implies its codec
   --store           Store without compressing
   --stdout          Write to stdout (mutually exclusive with -o)
   --force           Overwrite output
@@ -313,6 +330,11 @@ Options:
     r = parseArgs(["zipd", "compress", "in", "-o", "out", "--codec", "zstd"]);
     assert(r.ok && r.value.settings.container == ContainerKind.zstd);
     assert(!parseArgs(["zipd", "compress", "in", "-o", "o", "--codec", "x"]).ok);
+    r = parseArgs(["zipd", "compress", "in", "-o", "out.zph"]);
+    assert(r.ok && r.value.settings.container == ContainerKind.zph);
+    assert(r.value.settings.level == 6);
+    r = parseArgs(["zipd", "compress", "in", "-o", "out", "--codec", "zph"]);
+    assert(r.ok && r.value.settings.codec == CodecId.zph);
 }
 
 @safe unittest

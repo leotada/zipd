@@ -31,6 +31,7 @@ import zipd.compressor.errors : Result, ErrorKind, ErrorInfo,
 import zipd.compressor.settings : CompressionSettings, CompressionStats,
     CompressMode, ContainerKind, maxThreads;
 import zipd.compressor.zstd_enc : ZstdEncContext, zstdEncodeFrameWithContext, zstdEncodeBound;
+import zipd.compressor.zph_enc : ZphEncContext, zphEncodeFrame, zphEncodeBound;
 import zipd.compressor.checksum : Crc32;
 import zipd.compressor.deflate_enc : storeEncode, storeEncodeBound;
 import zipd.compressor.deflate_enc_huffman :
@@ -295,6 +296,7 @@ teardown:
 private void workerLoop(scope Pool pool) @safe nothrow
 {
     ZstdEncContext zstdCtx;
+    ZphEncContext zphCtx;
     while (true)
     {
         // Find a job (lowest-index submitted slot) under the lock.
@@ -326,7 +328,8 @@ private void workerLoop(scope Pool pool) @safe nothrow
         {
             auto r = encodeMember(
                 pool.slots[slot].input[0 .. pool.slots[slot].inputLen],
-                pool.container, pool.mode, pool.level, outBuf, zstdCtx);
+                pool.container, pool.mode, pool.level, outBuf, zstdCtx,
+                zphCtx);
             if (!r.ok)
                 err = ErrorInfo(r.error.kind, r.error.message);
             else
@@ -367,8 +370,23 @@ private Result!EncodedMember encodeMember(const(ubyte)[] input,
                                           CompressMode mode,
                                           uint level,
                                           ubyte[] outBuf,
-                                          ref ZstdEncContext zstdCtx) @safe
+                                          ref ZstdEncContext zstdCtx,
+                                          ref ZphEncContext zphCtx) @safe
 {
+    if (container == ContainerKind.zph)
+    {
+        const need = zphEncodeBound(input.length);
+        if (outBuf.length < need)
+            outBuf = new ubyte[need];
+        auto r = zphEncodeFrame(zphCtx, input, outBuf, level,
+            mode == CompressMode.store);
+        if (!r.ok)
+            return failure!EncodedMember(r.error.kind, r.error.message);
+        EncodedMember m;
+        m.buf = outBuf;
+        m.len = r.value;
+        return success(m);
+    }
     if (container == ContainerKind.zstd)
     {
         const need = zstdEncodeBound(input.length);

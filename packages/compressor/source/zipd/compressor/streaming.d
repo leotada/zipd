@@ -29,6 +29,9 @@ import zipd.compressor.zstd_enc : ZstdEncContext, zstdEncodeFrameWithContext,
     zstdEncodeBound;
 import zipd.compressor.zstd_dec : zstdDecodeToSink;
 import zipd.compressor.zstd_frame : isZstdMagic;
+import zipd.compressor.zph_enc : ZphEncContext, zphEncodeFrame, zphEncodeBound;
+import zipd.compressor.zph_dec : zphDecodeToSink;
+import zipd.compressor.zph_format : isZphMagic;
 import zipd.compressor.unsafe : readInto, writeAll, flush, fileSize,
     renameFile, removeFileNoThrow, standardOutput;
 
@@ -217,9 +220,10 @@ private Result!CompressionStats compressWith(string inputPath,
     settings = norm.value;
 
     if (settings.container != ContainerKind.gzip
-        && settings.container != ContainerKind.zstd)
+        && settings.container != ContainerKind.zstd
+        && settings.container != ContainerKind.zph)
         return failure!CompressionStats(ErrorKind.unsupported,
-            "only gzip and zstd containers are supported");
+            "only gzip, zstd and zph containers are supported");
     if (settings.mode != CompressMode.store
         && settings.mode != CompressMode.deflate)
         return failure!CompressionStats(ErrorKind.unsupported,
@@ -239,10 +243,12 @@ private Result!CompressionStats compressStream(ref File inFile,
     // members. FNAME only exists in the single-member gzip path.
     const wantThreads = effectiveThreads(settings.threads);
     if (wantThreads > 1
-        && (!settings.storeName || settings.container == ContainerKind.zstd))
+        && (!settings.storeName || settings.container != ContainerKind.gzip))
         return compressMultiMember(inFile, outFile, settings, "");
     if (settings.container == ContainerKind.zstd)
         return compressZstd(inFile, outFile, settings);
+    if (settings.container == ContainerKind.zph)
+        return compressZph(inFile, outFile, settings);
     return compressGzip(inFile, outFile, settings, inputPath);
 }
 
@@ -268,6 +274,41 @@ private Result!CompressionStats compressZstd(ref File inFile,
             encBuf = new ubyte[need];
         auto enc = zstdEncodeFrameWithContext(ctx, data, encBuf,
             settings.level, settings.mode == CompressMode.store);
+        if (!enc.ok)
+            return failure!CompressionStats(enc.error.kind, enc.error.message);
+        if (!safeWrite(outFile, encBuf[0 .. enc.value]))
+            return failure!CompressionStats(ErrorKind.io, "write failed");
+        st.inputBytes += data.length;
+        st.outputBytes += enc.value;
+        st.blocks++;
+        if (data.length < segmentBytes)
+            break;
+    }
+    return success(st);
+}
+
+/// Single-thread ZPH: one frame per segment.
+private Result!CompressionStats compressZph(ref File inFile,
+    ref File outFile, CompressionSettings settings) @safe
+{
+    CompressionStats st;
+    ZphEncContext ctx;
+    ubyte[] encBuf;
+    bool first = true;
+    while (true)
+    {
+        auto seg = readUpTo(inFile, segmentBytes);
+        if (!seg.ok)
+            return failure!CompressionStats(seg.error.kind, seg.error.message);
+        const(ubyte)[] data = seg.value;
+        if (data.length == 0 && !first)
+            break;
+        first = false;
+        const need = zphEncodeBound(data.length);
+        if (encBuf.length < need)
+            encBuf = new ubyte[need];
+        auto enc = zphEncodeFrame(ctx, data, encBuf, settings.level,
+            settings.mode == CompressMode.store);
         if (!enc.ok)
             return failure!CompressionStats(enc.error.kind, enc.error.message);
         if (!safeWrite(outFile, encBuf[0 .. enc.value]))
@@ -446,7 +487,7 @@ Result!CompressionStats testFile(string inputPath) @safe
     return decodeTo(src.value, (scope const(ubyte)[]) => true);
 }
 
-/// Decode a gzip or ZSTD stream held in memory, passing the output to
+/// Decode a gzip, ZSTD or ZPH stream held in memory, passing the output to
 /// `sink` in order. Output memory is bounded by the codec's window.
 Result!CompressionStats decodeTo(const(ubyte)[] src,
     scope ByteSink sink) @safe
@@ -457,6 +498,15 @@ Result!CompressionStats decodeTo(const(ubyte)[] src,
 
     CompressionStats st;
     st.inputBytes = src.length;
+    if (isZphMagic(src))
+    {
+        auto zr = zphDecodeToSink(src, sink);
+        if (!zr.ok)
+            return failure!CompressionStats(zr.error.kind, zr.error.message);
+        st.outputBytes = zr.value.produced;
+        st.blocks = zr.value.frames;
+        return success(st);
+    }
     if (isZstdMagic(src))
     {
         auto zr = zstdDecodeToSink(src, sink);
@@ -666,7 +716,7 @@ version (unittest)
 
     const dir = scratchDir("fail");
     scope (exit) removeTree(dir);
-    foreach (codec; [ContainerKind.gzip, ContainerKind.zstd])
+    foreach (codec; [ContainerKind.gzip, ContainerKind.zstd, ContainerKind.zph])
     {
         const inPath = buildPath(dir, "in");
         const packed = buildPath(dir, "packed");
