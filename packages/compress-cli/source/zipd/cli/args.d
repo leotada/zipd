@@ -34,9 +34,10 @@ struct Options
     CompressionSettings settings;
 }
 
-/// Level used for ZSTD without `--level`, as in zstd itself. gzip keeps
-/// the library default (6), as gzip does.
+/// Level used for ZSTD and ZPH without `--level` (balanced speed/ratio).
+/// gzip keeps the library default (6), as gzip does.
 private enum uint zstdDefaultLevel = 3;
+private enum uint zphDefaultLevel = 3;
 
 Result!Options parseArgs(scope string[] argv) @safe
 {
@@ -204,8 +205,13 @@ Result!Options parseArgs(scope string[] argv) @safe
         }
     }
 
-    if (!explicitLevel && o.settings.codec == CodecId.zstd)
-        o.settings.level = zstdDefaultLevel;
+    if (!explicitLevel)
+    {
+        if (o.settings.codec == CodecId.zstd)
+            o.settings.level = zstdDefaultLevel;
+        else if (o.settings.codec == CodecId.zph)
+            o.settings.level = zphDefaultLevel;
+    }
 
     o.settings.storeName = o.storeName;
     return success(o);
@@ -293,7 +299,7 @@ Usage:
   zipd info       <input>
 
 Options:
-  --level N         Compression level 1..9 (default 6 gzip and zph, 3 zstd;
+  --level N         Compression level 1..9 (default 6 gzip, 3 zstd and zph;
                     ignored with --store)
   --threads N       Worker count for compress/decompress/test 0..128,
                     0 = auto (default)
@@ -346,7 +352,7 @@ Options:
     assert(!parseArgs(["zipd", "compress", "in", "-o", "o", "--codec", "x"]).ok);
     r = parseArgs(["zipd", "compress", "in", "-o", "out.zph"]);
     assert(r.ok && r.value.settings.container == ContainerKind.zph);
-    assert(r.value.settings.level == 6);
+    assert(r.value.settings.level == 3);
     r = parseArgs(["zipd", "compress", "in", "-o", "out", "--codec", "zph"]);
     assert(r.ok && r.value.settings.codec == CodecId.zph);
 }
@@ -360,9 +366,12 @@ Options:
     }
     assert(level("-o", "out.gz") == 6);
     assert(level("-o", "out.zst") == 3);
+    assert(level("-o", "out.zph") == 3);
     assert(level("--stdout", "--codec", "zstd") == 3);
+    assert(level("--stdout", "--codec", "zph") == 3);
     assert(level("-o", "out.zst", "--codec", "gzip") == 6);
     assert(level("-o", "out.zst", "--level", "6") == 6);
+    assert(level("-o", "out.zph", "--level", "6") == 6);
     assert(level("--level", "9", "-o", "out.zst") == 9);
 }
 

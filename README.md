@@ -272,7 +272,7 @@ zipd info       <input>
 
 | Option              | Meaning                                                            |
 | ------------------- | ------------------------------------------------------------------ |
-| `--level N`         | Level `1..9` (default `6` gzip and zph, `3` zstd). Ignored with `--store`. |
+| `--level N`         | Level `1..9` (default `6` gzip, `3` zstd and zph). Ignored with `--store`. |
 | `--codec NAME`      | `deflate`/`gzip` (default), `zstd` or `zph`; `.zst`/`.zph` outputs imply theirs. |
 | `--threads N`       | Worker count `0..128`; `0` = auto (default).                       |
 | `--chunk-size SIZE` | Independent frame/member size, e.g. `256k`, `16m`; auto (`1 MiB` gzip/zstd, `16–64 MiB` ZPH), at most 1 GiB. |

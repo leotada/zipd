@@ -27,11 +27,11 @@
 The `.zph` output extension (or `--codec zph`) selects ZPH (`zipd` currently writes **ZPH v2** frames and seamlessly decodes ZPH v1, ZPH v2, skippable frames, and mixed concatenated streams):
 
 ```bash
-# Compress at the default level (6) using all CPU cores
+# Compress at the default level (3) using all CPU cores
 zipd compress input.bin -o input.bin.zph
 
-# Fast compression (L1 or L3) with explicit thread count
-zipd compress --level 3 --threads 16 input.bin -o input.bin.zph
+# High-ratio compression (L6) with explicit thread count
+zipd compress --level 6 --threads 16 input.bin -o input.bin.zph
 
 # Maximum compression (L9, up to 256 MiB window)
 zipd compress --level 9 input.bin -o input.bin.zph
@@ -47,7 +47,7 @@ zipd info input.bin.zph
 ### Relevant CLI Options
 
 - `--codec zph` — Force ZPH even when output does not end in `.zph` (e.g. `--stdout`).
-- `--level 1..9` — Preset `1` (fastest) to `9` (maximum ratio); ZPH defaults to **`6`**.
+- `--level 1..9` — Preset `1` (fastest) to `9` (maximum ratio); ZPH defaults to **`3`** (balanced speed/ratio).
 - `--threads N` — Worker count `0..128` (`0` = logical CPU count). Output bytes are identical regardless of `N` for a fixed `--chunk-size`.
 - `--chunk-size SIZE` — Frame size when splitting large inputs into independent frames (e.g. `16m`, `64m`, max `1 GiB`). When omitted (`0`), ZPH auto-selects **`16 MiB`** (`L <= 6`), **`32 MiB`** (`L7..L8`), or **`64 MiB`** (`L9`).
 - `--max-memory SIZE` — Memory governor limit for multi-threaded decompression (default **`2 GiB`**). Caps simultaneous active frame windows and assigns spare threads to intra-frame Sync Group workers.
@@ -115,10 +115,10 @@ Exact presets defined in [`zph_v2_enc.d`](packages/compressor/source/zipd/compre
 |---:|---:|---:|---:|---|---|---|
 | **1** | `1 MiB` (`log 20`) | `16 MiB` | `2 MiB` | Row SWAR (`depth 6`) | Greedy (`lazySteps 0`) | Fast bypass, `BCJ`, `order0`/`subAll`, `repeat` |
 | **2** | `2 MiB` (`log 21`) | `16 MiB` | `2 MiB` | Row SWAR (`depth 10`) | Lazy-1 (`lazySteps 1`) | + wider window & lazy match evaluation |
-| **3** | `4 MiB` (`log 22`) | `16 MiB` | `2 MiB` | Row SWAR + `head2` (`depth 16`) | Lazy-2 (`lazySteps 2`) | + `subFirst`, `pos4`, `ofCtx`, `Align` |
+| **3** *(default)* | `4 MiB` (`log 22`) | `16 MiB` | `2 MiB` | Row SWAR + `head2` (`depth 16`) | Lazy-2 (`lazySteps 2`) | + `subFirst`, `pos4`, `ofCtx`, `Align` |
 | **4** | `8 MiB` (`log 23`) | `16 MiB` | `2 MiB` | 2-stage RMF + `head2` (`rmfDepth 12`) | Optimal 1-pass | + `batchO1`, `mlCtx`, `Delta`, block split |
-| **5** | `16 MiB` (`log 24`) | `16 MiB` | `2 MiB` | 2-stage RMF + `head2` (`rmfDepth 16`) | Optimal 1-pass | + `niceLen 96`, deeper RMF chains |
-| **6** *(default)* | `32 MiB` (`log 25`) | `16 MiB` | `2 MiB` | 2-stage RMF + `head2` (`rmfDepth 20`) | Optimal 2-pass (`2-arrival`) | + custom `ctxMap`, `match + 1 lit + rep0` lookahead |
+| **5** | `16 MiB` (`log 24`) | `16 MiB` | `2 MiB` | 2-stage RMF + `head2` (`rmfDepth 16`) | Optimal 2-pass (`2-arrival`) | + `niceLen 96`, deeper RMF chains |
+| **6** | `32 MiB` (`log 25`) | `16 MiB` | `2 MiB` | 2-stage RMF + `head2` (`rmfDepth 20`) | Optimal 2-pass (`2-arrival`) | + custom `ctxMap`, `match + 1 lit + rep0` lookahead |
 | **7** | `64 MiB` (`log 26`) | `32 MiB` | `4 MiB` | 2-stage RMF + `head2` (`rmfDepth 24`) | Optimal 2-pass (`2-arrival`) | + `niceLen 192`, deeper `chain4` search |
 | **8** | `64 MiB` (`log 26`) | `32 MiB` | `4 MiB` | 2-stage RMF + `head2` (`rmfDepth 28`) | Optimal 2-pass (`2-arrival`) | + `depth 96`, `rmfSteps 20` |
 | **9** | `256 MiB` (`log 28`) | `64 MiB` | `4 MiB` | 2-stage RMF + `head2` (`rmfDepth 32`) | Optimal 2-pass (`tries 2`) | + `niceLen 256`, maximum `ctxMap`/cost tries |

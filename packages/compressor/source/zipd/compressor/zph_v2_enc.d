@@ -261,7 +261,7 @@ package V2LevelCfg v2LevelConfig(uint level, size_t inputLen, uint optWindowLog)
         V2LevelCfg(21, 18, 17,  10, 1, false, V2ParserKind.lazy_,     64, 0, 1, false,  2u << 20,  0,  0,  0), // 2
         V2LevelCfg(22, 19, 18,  16, 2, true,  V2ParserKind.lazy_,     64, 0, 1, false,  2u << 20,  0,  0,  0), // 3
         V2LevelCfg(23, 19,  0,  20, 0, true,  V2ParserKind.optimal1,  64, 1, 1, true,   2u << 20, 12,  6,  4), // 4
-        V2LevelCfg(24, 20,  0,  32, 0, true,  V2ParserKind.optimal1,  96, 1, 1, true,   2u << 20, 16,  8,  6), // 5
+        V2LevelCfg(24, 20,  0,  32, 0, true,  V2ParserKind.optimal2,  96, 2, 1, true,   2u << 20, 16,  8,  6), // 5
         V2LevelCfg(25, 20,  0,  48, 0, true,  V2ParserKind.optimal2, 128, 2, 1, true,   2u << 20, 20,  8,  6), // 6
         V2LevelCfg(26, 21,  0,  64, 0, true,  V2ParserKind.optimal2, 192, 2, 1, true,   4u << 20, 24, 16, 12), // 7
         V2LevelCfg(26, 21,  0,  96, 0, true,  V2ParserKind.optimal2, 192, 2, 1, true,   4u << 20, 28, 20, 16), // 8
