@@ -38,7 +38,7 @@ import zipd.compressor.zph_v2_dec : V2DecodedEntropy, ZphV2DecState,
     zphV2DecodeFrame, zphV2InspectFrame;
 import zipd.compressor.zph_v2_enc : V2BlockClass, V2GroupPlan, V2LevelCfg,
     V2ParserKind, ZphV2EncOptions, ZphV2EncState, encodeV2SyncGroupBlocks,
-    isNonOptimalParser, prepareV2SyncGroup, v2LevelConfig, zphV2EncodeBound,
+    V2MatchFinder, prepareV2SyncGroup, v2LevelConfig, zphV2EncodeBound,
     zphV2EncodeFrame;
 import zipd.compressor.zph_v2_filters : applyV2FilterDecode;
 import zipd.compressor.zph_v2_format : ZphSidxEntry, ZphV2BlockType,
@@ -263,7 +263,7 @@ Result!size_t zphV2EncodeFrameMT(
     {
         if (gp.hasFilter)
             anyFilter = true;
-        if (!isNonOptimalParser(cfg.parser))
+        if (cfg.finder == V2MatchFinder.rmf)
         {
             foreach (bi, kind; gp.kinds)
             {
@@ -294,7 +294,7 @@ Result!size_t zphV2EncodeFrameMT(
 
     // Stage 1 + 2: parallel deterministic compact RMF.
     uint[] rmfTable;
-    if (!isNonOptimalParser(cfg.parser) && activeSpans.length > 0)
+    if (activeSpans.length > 0)
     {
         rmfTable = new uint[input.length];
         buildV2Rmf(lzInput, activeSpans, rmfTable, window, cfg.rmfDepth,

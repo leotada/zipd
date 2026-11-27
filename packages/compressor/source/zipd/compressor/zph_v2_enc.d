@@ -142,6 +142,7 @@ struct ZphV2EncState
     uint[] head4;
     uint[] chain4;
     uint[] son;
+    uint[] btSon; // `son` doubles as the single-thread RMF table
     uint[] mStart;
     V2Match[] mList;
     V2OptWorkspace optWs;
@@ -236,6 +237,17 @@ package bool isNonOptimalParser(V2ParserKind p) pure nothrow @nogc
     return p == V2ParserKind.lazy_ || p == V2ParserKind.fast_;
 }
 
+package enum V2MatchFinder : ubyte
+{
+    hash = 0, // fast/lazy parsers, own hash tables
+    binTree = 1, // per Sync-Group binary tree (local window)
+    rmf = 2, // global Radix Match Finder over the whole frame
+}
+
+/// Local binary-tree window and how much history it indexes before a Sync Group.
+private enum uint v2TreeWindowLog = 21;
+private enum size_t v2TreeWarmup = 1u << 19;
+
 /// Level-derived window/hash/search parameters for ZPH v2 (`ZPH_V2_SPEC.md` §10.4).
 package struct V2LevelCfg
 {
@@ -254,6 +266,7 @@ package struct V2LevelCfg
     uint rmfDepth;
     uint rmfSteps;
     uint chain4Steps;
+    V2MatchFinder finder;
 }
 
 package V2LevelCfg v2LevelConfig(uint level, size_t inputLen, uint optWindowLog)
@@ -265,15 +278,15 @@ package V2LevelCfg v2LevelConfig(uint level, size_t inputLen, uint optWindowLog)
         level = 9;
 
     static immutable V2LevelCfg[9] presets = [
-        V2LevelCfg(22, 15,  0,   2, 0, false, V2ParserKind.fast_,     64, 0, 1, false,  4u << 20,  0,  0,  0), // 1
-        V2LevelCfg(21, 18, 17,  10, 1, false, V2ParserKind.lazy_,     64, 0, 1, false,  2u << 20,  0,  0,  0), // 2
-        V2LevelCfg(22, 19, 18,  16, 2, true,  V2ParserKind.lazy_,     64, 0, 1, false,  2u << 20,  0,  0,  0), // 3
-        V2LevelCfg(23, 19,  0,  20, 0, true,  V2ParserKind.optimal1,  64, 1, 1, true,   2u << 20, 12,  6,  4), // 4
-        V2LevelCfg(24, 20,  0,  32, 0, true,  V2ParserKind.optimal2,  96, 2, 1, true,   2u << 20, 16,  8,  6), // 5
-        V2LevelCfg(25, 20,  0,  48, 0, true,  V2ParserKind.optimal2, 128, 2, 1, true,   2u << 20, 20,  8,  6), // 6
-        V2LevelCfg(26, 21,  0,  64, 0, true,  V2ParserKind.optimal2, 192, 2, 1, true,   4u << 20, 24, 16, 12), // 7
-        V2LevelCfg(26, 21,  0,  96, 0, true,  V2ParserKind.optimal2, 192, 2, 1, true,   4u << 20, 28, 20, 16), // 8
-        V2LevelCfg(28, 22,  0, 128, 0, true,  V2ParserKind.optimal2, 256, 2, 2, true,   4u << 20, 32, 24, 20), // 9
+        V2LevelCfg(22, 15,  0,   2, 0, false, V2ParserKind.fast_,     64, 0, 1, false,  4u << 20,  0,  0,  0, V2MatchFinder.hash), // 1
+        V2LevelCfg(21, 18, 17,  10, 1, false, V2ParserKind.lazy_,     64, 0, 1, false,  2u << 20,  0,  0,  0, V2MatchFinder.hash), // 2
+        V2LevelCfg(22, 19, 18,  16, 2, true,  V2ParserKind.lazy_,     64, 0, 1, false,  2u << 20,  0,  0,  0, V2MatchFinder.hash), // 3
+        V2LevelCfg(23, 19,  0,  6, 0, true,  V2ParserKind.optimal1,  64, 1, 1, true,   4u << 20, 12,  6,  4, V2MatchFinder.binTree), // 4
+        V2LevelCfg(24, 20,  0,  32, 0, true,  V2ParserKind.optimal2,  96, 2, 1, true,   2u << 20, 16,  8,  6, V2MatchFinder.rmf), // 5
+        V2LevelCfg(25, 20,  0,  48, 0, true,  V2ParserKind.optimal2, 128, 2, 1, true,   2u << 20, 20,  8,  6, V2MatchFinder.rmf), // 6
+        V2LevelCfg(26, 21,  0,  64, 0, true,  V2ParserKind.optimal2, 192, 2, 1, true,   4u << 20, 24, 16, 12, V2MatchFinder.rmf), // 7
+        V2LevelCfg(26, 21,  0,  96, 0, true,  V2ParserKind.optimal2, 192, 2, 1, true,   4u << 20, 28, 20, 16, V2MatchFinder.rmf), // 8
+        V2LevelCfg(28, 22,  0, 128, 0, true,  V2ParserKind.optimal2, 256, 2, 2, true,   4u << 20, 32, 24, 20, V2MatchFinder.rmf), // 9
     ];
 
     V2LevelCfg cfg = presets[level - 1];
@@ -2972,7 +2985,7 @@ package Result!size_t encodeV2SyncGroupBlocks(
                 cfg.hashLog, (size_t(1) << cfg.chainLog) - 1);
         }
     }
-    else
+    else if (cfg.finder == V2MatchFinder.rmf)
     {
         ensureSlice(st.head2, 65_536);
         ensureSlice(st.head3, 65_536);
@@ -2990,6 +3003,29 @@ package Result!size_t encodeV2SyncGroupBlocks(
                 st.head2[0 .. 65_536], st.head3[0 .. 65_536],
                 st.head4[0 .. 65_536], st.chain4[0 .. 262_144]);
         }
+    }
+
+    V2BinTree tree;
+    if (cfg.finder == V2MatchFinder.binTree)
+    {
+        immutable uint treeLog = cfg.windowLog < v2TreeWindowLog
+            ? cfg.windowLog : v2TreeWindowLog;
+        tree.setup(lzAll.length, cfg.hashLog, treeLog, cfg.depth, st.head,
+            st.head2, st.head3, st.btSon);
+        V2Match[32] scratch = void;
+        immutable size_t warmStart = gp.gStart > v2TreeWarmup
+            ? gp.gStart - v2TreeWarmup : 0;
+        foreach (p; warmStart .. gp.gStart)
+            tree.find(lzAll, p, gp.gEnd, cfg.niceLen, st.head, st.head2,
+                st.head3, st.btSon, scratch[]);
+    }
+
+    // Blocks that skip match collection still have to feed the tree.
+    void indexSkipped(size_t bs, size_t be)
+    {
+        if (cfg.finder == V2MatchFinder.binTree)
+            tree.insertRange(lzAll, bs, be, st.head, st.head2, st.head3,
+                st.btSon);
     }
 
     ensureSlice(st.blockBuf, blockCap + 8192);
@@ -3012,6 +3048,7 @@ package Result!size_t encodeV2SyncGroupBlocks(
             outBuf[outPos++] = bh;
             putVarint(outBuf, outPos, decSize);
             outBuf[outPos++] = gp.rleBytes[bi];
+            indexSkipped(bs, be);
             if (cfg.parser == V2ParserKind.lazy_)
                 insertHashUpTo(lzAll, hashNext, be, st.head, st.chain,
                     cfg.useHead2 ? st.head2[0 .. 65_536] : null,
@@ -3027,6 +3064,7 @@ package Result!size_t encodeV2SyncGroupBlocks(
             putVarint(outBuf, outPos, decSize);
             outBuf[outPos .. outPos + decSize] = lzBlk[];
             outPos += decSize;
+            indexSkipped(bs, be);
             if (kind == V2BlockClass.forceRaw)
             {
                 if (cfg.parser == V2ParserKind.lazy_)
@@ -3064,11 +3102,15 @@ package Result!size_t encodeV2SyncGroupBlocks(
         else
         {
             immutable uint optSufLen = opts.level == 6 ? 48u : cfg.niceLen;
-            collectV2BlockMatchesRmf(lzAll, bs, be, rmfTable, window,
-                cfg.niceLen, cfg.rmfSteps, cfg.chain4Steps,
-                st.head2[0 .. 65_536], st.head3[0 .. 65_536],
-                st.head4[0 .. 65_536], st.chain4[0 .. 262_144],
-                st.mStart, st.mList, optSufLen);
+            if (cfg.finder == V2MatchFinder.binTree)
+                collectV2BlockMatches(tree, lzAll, bs, be, cfg.niceLen,
+                    st.head, st.head2, st.head3, st.btSon, st.mStart, st.mList);
+            else
+                collectV2BlockMatchesRmf(lzAll, bs, be, rmfTable, window,
+                    cfg.niceLen, cfg.rmfSteps, cfg.chain4Steps,
+                    st.head2[0 .. 65_536], st.head3[0 .. 65_536],
+                    st.head4[0 .. 65_536], st.chain4[0 .. 262_144],
+                    st.mStart, st.mList, optSufLen);
 
             immutable bool twoArr = cfg.parser == V2ParserKind.optimal2;
             size_t runOpt(bool fresh, ref uint[7] outR, out V2BlockStats bSt,
@@ -3284,7 +3326,7 @@ Result!size_t zphV2EncodeFrame(
                 cfg.enableSplit && !opts.disableBlockSplit, opts, null);
             if (groups[gi].hasFilter)
                 anyFilter = true;
-            if (!isNonOptimalParser(cfg.parser))
+            if (cfg.finder == V2MatchFinder.rmf)
             {
                 foreach (bi, kind; groups[gi].kinds)
                 {
@@ -3295,7 +3337,7 @@ Result!size_t zphV2EncodeFrame(
         }
 
         scope const(ubyte)[] lzAll = input;
-        if (anyFilter || (!isNonOptimalParser(cfg.parser) && activeSpans.length > 0))
+        if (anyFilter || activeSpans.length > 0)
         {
             ensureSlice(st.lzInput, input.length);
             ubyte[] lzMut = st.lzInput[0 .. input.length];
@@ -3315,7 +3357,7 @@ Result!size_t zphV2EncodeFrame(
         }
 
         uint[] rmfTable;
-        if (!isNonOptimalParser(cfg.parser) && activeSpans.length > 0)
+        if (activeSpans.length > 0)
         {
             ensureSlice(st.son, input.length);
             rmfTable = st.son[0 .. input.length];
