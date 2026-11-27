@@ -20,6 +20,7 @@ module zipd.compressor.zph_v2_rmf;
 import core.sync.condition : Condition;
 import core.sync.mutex : Mutex;
 import core.thread : Thread;
+import std.algorithm.sorting : sort;
 
 import zipd.compressor.unsafe : condNotifyAll, condWait, joinThread, mutexLock,
     mutexUnlock, newCondition, newMutex, spawnThread;
@@ -337,20 +338,6 @@ private void refineRmfBucket(
             continue;
         }
 
-        if (d >= 4)
-        {
-            foreach (i; 1 .. len)
-            {
-                immutable uint p = g[i];
-                immutable uint prev = g[i - 1];
-                if (p - prev <= window)
-                    updateRmfLink(table, p, d, prev);
-            }
-        }
-
-        if (tmpBuf.length < len)
-            tmpBuf = new uint[len];
-
         uint[256] c = 0;
         foreach (i; 0 .. len)
         {
@@ -358,6 +345,17 @@ private void refineRmfBucket(
             if (cast(size_t) p + d < data.length)
                 ++c[data[cast(size_t) p + d]];
         }
+
+        // The whole group shares the next byte: the child is this same group,
+        // and it overwrites every link this depth would have written.
+        if (cast(size_t) g[0] + d < data.length && c[data[cast(size_t) g[0] + d]] == len)
+        {
+            pushTask(off, len, d + 1);
+            continue;
+        }
+
+        if (tmpBuf.length < len)
+            tmpBuf = new uint[len];
 
         uint[256] pOff = void;
         uint[256] curOff = void;
@@ -369,17 +367,24 @@ private void refineRmfBucket(
             acc += c[bv];
         }
 
-        if (acc == 0)
-            continue;
-
+        // A child writes a strictly longer link for every position whose
+        // predecessor inside that child is within the window. Only the other
+        // positions need this depth's link (dropped at end of data, first or
+        // only member of a child, or child predecessor out of window).
+        immutable bool linkHere = d >= 4;
         foreach (i; 0 .. len)
         {
             immutable uint p = g[i];
+            bool covered = false;
             if (cast(size_t) p + d < data.length)
             {
                 immutable ubyte bv = data[cast(size_t) p + d];
-                tmpBuf[curOff[bv]++] = p;
+                immutable uint at = curOff[bv]++;
+                covered = at > pOff[bv] && p - tmpBuf[at - 1] <= window;
+                tmpBuf[at] = p;
             }
+            if (linkHere && !covered && i > 0 && p - g[i - 1] <= window)
+                updateRmfLink(table, p, d, g[i - 1]);
         }
         g[0 .. acc] = tmpBuf[0 .. acc];
 
@@ -571,6 +576,9 @@ void buildV2Rmf(
                 joinThread(t);
             return;
         }
+
+        // Largest buckets first, so a big one never starts last.
+        sort!((a, b) => pool2.bucketCnt[a] > pool2.bucketCnt[b])(pool2.heavyBuckets);
 
         pool1.sortedPos = new uint[totalActive];
         pool2.sortedPos = pool1.sortedPos;
@@ -956,6 +964,69 @@ void collectV2BlockMatchesRmf(
             assert(m.dist > 0 && m.dist <= pos);
             assert(pos + m.len <= buf.length);
             assert(buf[pos .. pos + m.len] == buf[pos - m.dist .. pos - m.dist + m.len]);
+        }
+    }
+}
+
+@safe unittest
+{
+    // Golden RMF tables: refinement shortcuts must not change a single link.
+    // Covers deep radix splits, long shared prefixes, windows smaller than the
+    // bucket span (parent links survive) and positions near the end of data.
+    import zipd.compressor.xxhash : xxh64;
+
+    auto buf = new ubyte[600_000];
+    uint x = 0x9E3779B9u;
+    uint next() @safe
+    {
+        x = x * 1664525u + 1013904223u;
+        return x >> 16;
+    }
+
+    size_t at = 0;
+    void put(scope const(char)[] s) @safe
+    {
+        foreach (ch; s)
+            if (at < 400_000)
+                buf[at++] = cast(ubyte) ch;
+    }
+
+    while (at < 400_000)
+    {
+        put("2026-01-01T00:00:00 INFO service=api request_id=");
+        foreach (_; 0 .. 1 + next() % 5)
+            put(["0", "1", "7"][next() % 3]);
+        put([" status=200 OK\n", " status=404 NOT FOUND\n", " retry\n"][next() % 3]);
+    }
+    foreach (i; 400_000 .. 500_000)
+        buf[i] = cast(ubyte)("abcde"[i % 5]);
+    foreach (i; 500_000 .. buf.length)
+        buf[i] = cast(ubyte)('a' + next() % 3);
+
+    V2BlockSpan[1] spans = [V2BlockSpan(0, buf.length, false)];
+    static immutable ulong[9] golden = [
+        6108833132060115254uL,
+        17701465887845423833uL,
+        5904063668486745797uL,
+        9008722771491902202uL,
+        275842627839436887uL,
+        16084971914924709798uL,
+        588590767350991718uL,
+        588590767350991718uL,
+        588590767350991718uL,
+    ];
+    auto table = new uint[buf.length];
+    size_t i;
+    foreach (window; [size_t(1) << 20, size_t(4096), size_t(64)])
+    {
+        foreach (depth; [6u, 12u, 32u])
+        {
+            foreach (threads; [1, 8])
+            {
+                buildV2Rmf(buf, spans[], table, window, depth, 64, threads);
+                assert(xxh64(cast(const(ubyte)[]) table) == golden[i]);
+            }
+            ++i;
         }
     }
 }
