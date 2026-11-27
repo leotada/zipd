@@ -65,7 +65,7 @@ zipd info input.bin.zph
 | Sequence model | Static order-0 literal/sequence tables | `LL` (`50`), `ML` (`120`), `OF` (`63`, 7 `reps`), `Align` (`16`), conditional `mlCtx`/`ofCtx`, `repeat` across blocks |
 | Literal modes | `order0`, `pos4`, `o1`, `o1-small`, `match4` | `order0`, `pos4` (RLE shortcut), `batchO1` (baked `ctxMap`), `subAll`, `subFirst` (LZMA-style), `inlineO1`/`inlineRef` |
 | Parallelism | Chunk-per-frame (`chunkSize`) | **Intra-frame Sync Groups** (`syncPoint`) + **Inter-frame `SIDX` seek index** + `1T == NT` bit-identity |
-| Match finder | Hash chain / binary tree | Row SWAR (`L1..L3`) + 2-stage deterministic compact RMF (`L4..L9`) |
+| Match finder | Hash chain / binary tree | Hash tables/chains (`L1..L3`), local binary tree (`L4`), 2-stage deterministic compact RMF (`L5..L9`) |
 
 ---
 
@@ -109,23 +109,27 @@ All compressed ZPH v2 streams (`order0`, `pos4`, `batchO1`, `firstLits`, `LL`, `
 
 ## Compression Levels (`L1..L9`)
 
-Exact presets defined in [`zph_v2_enc.d`](packages/compressor/source/zipd/compressor/zph_v2_enc.d#L251-L286) and auto chunking in [`settings.d`](packages/compressor/source/zipd/compressor/settings.d#L76-L89):
+Presets from `v2LevelConfig` in [`zph_v2_enc.d`](packages/compressor/source/zipd/compressor/zph_v2_enc.d); auto chunk (frame) size from [`settings.d`](packages/compressor/source/zipd/compressor/settings.d). The effective window never exceeds the frame.
 
-| Level | Default Window | Auto Chunk | Sync Group | Match Finder | Parser | Notable Features |
-|---:|---:|---:|---:|---|---|---|
-| **1** | `1 MiB` (`log 20`) | `16 MiB` | `2 MiB` | Row SWAR (`depth 6`) | Greedy (`lazySteps 0`) | Fast bypass, `BCJ`, `order0`/`subAll`, `repeat` |
-| **2** | `2 MiB` (`log 21`) | `16 MiB` | `2 MiB` | Row SWAR (`depth 10`) | Lazy-1 (`lazySteps 1`) | + wider window & lazy match evaluation |
-| **3** *(default)* | `4 MiB` (`log 22`) | `16 MiB` | `2 MiB` | Row SWAR + `head2` (`depth 16`) | Lazy-2 (`lazySteps 2`) | + `subFirst`, `pos4`, `ofCtx`, `Align` |
-| **4** | `8 MiB` (`log 23`) | `16 MiB` | `2 MiB` | 2-stage RMF + `head2` (`rmfDepth 12`) | Optimal 1-pass | + `batchO1`, `mlCtx`, `Delta`, block split |
-| **5** | `16 MiB` (`log 24`) | `16 MiB` | `2 MiB` | 2-stage RMF + `head2` (`rmfDepth 16`) | Optimal 2-pass (`2-arrival`) | + `niceLen 96`, deeper RMF chains |
-| **6** | `32 MiB` (`log 25`) | `16 MiB` | `2 MiB` | 2-stage RMF + `head2` (`rmfDepth 20`) | Optimal 2-pass (`2-arrival`) | + custom `ctxMap`, `match + 1 lit + rep0` lookahead |
-| **7** | `64 MiB` (`log 26`) | `32 MiB` | `4 MiB` | 2-stage RMF + `head2` (`rmfDepth 24`) | Optimal 2-pass (`2-arrival`) | + `niceLen 192`, deeper `chain4` search |
-| **8** | `64 MiB` (`log 26`) | `32 MiB` | `4 MiB` | 2-stage RMF + `head2` (`rmfDepth 28`) | Optimal 2-pass (`2-arrival`) | + `depth 96`, `rmfSteps 20` |
-| **9** | `256 MiB` (`log 28`) | `64 MiB` | `4 MiB` | 2-stage RMF + `head2` (`rmfDepth 32`) | Optimal 2-pass (`tries 2`) | + `niceLen 256`, maximum `ctxMap`/cost tries |
+| Level | Max Window | Auto Chunk | Sync Group | Match Finder | Parser | `niceLen` / `sufLen` |
+|---:|---:|---:|---:|---|---|---:|
+| **1** | `4 MiB` | `4 MiB` | `4 MiB` | 2-slot hash (`depth 2`) | Greedy | `64` / - |
+| **2** | `2 MiB` | `4 MiB` | `2 MiB` | Hash chain (`depth 10`) | Lazy-1 | `64` / - |
+| **3** *(default)* | `4 MiB` | `8 MiB` | `2 MiB` | Hash chain + `head2` (`depth 16`) | Lazy-2 | `64` / - |
+| **4** | `8 MiB` (tree: `2 MiB`) | `16 MiB` | `4 MiB` | Binary tree per Sync Group (`depth 6`, `512 KiB` warm-up) | Optimal 1-arrival, 1 pass | `64` / `64` |
+| **5** | `16 MiB` | `16 MiB` | `2 MiB` | RMF (`depth 16`, steps `4`/`3`) | Optimal 2-arrival, 2 passes | `96` / `48` |
+| **6** | `32 MiB` | `16 MiB` | `2 MiB` | RMF (`depth 20`, steps `4`/`3`) | Optimal 2-arrival, 2 passes | `128` / `64` |
+| **7** | `64 MiB` | `32 MiB` | `4 MiB` | RMF (`depth 24`, steps `16`/`12`) | Optimal 2-arrival, 2 passes | `192` / `64` |
+| **8** | `64 MiB` | `32 MiB` | `4 MiB` | RMF (`depth 28`, steps `20`/`16`) | Optimal 2-arrival, 2 passes | `192` / `64` |
+| **9** | `256 MiB` | `64 MiB` | `4 MiB` | RMF (`depth 32`, steps `24`/`20`) | Optimal 2-arrival, 2 passes, 2 tries | `256` / `64` |
+
+RMF steps are `rmfSteps`/`chain4Steps`. `sufLen` is the match length that ends the candidate search; on repetitive data it matters more for ratio than the search depth.
 
 ---
 
 ## Verified 100 MiB Official Benchmark
+
+> The table below predates the `L4..L9` retuning: `L1`/`L3` rows are current, the `L6` rows are not. See [`tools/zph-v2-bench100.md`](tools/zph-v2-bench100.md) for the per-level numbers after the change.
 
 Measured by [`tools/zph-v2-bench100.sh`](tools/zph-v2-bench100.sh) on a **100.00 MiB (`104,857,600 B`)** mixed corpus (`35 MiB` structured logs, `30 MiB` ELF x86-64 binaries, `20 MiB` D/spec/headers/text, `15 MiB` incompressible LCG noise), compiled with **LDC 1.43** (`-O3 -release -mcpu=native -preview=dip1000`). Full details and baseline history are recorded in [`tools/zph-v2-bench100.md`](tools/zph-v2-bench100.md).
 
@@ -156,7 +160,7 @@ Measured by [`tools/zph-v2-bench100.sh`](tools/zph-v2-bench100.sh) on a **100.00
 | `zph_tans.d` | 4-state interleaved Forward-LSB tANS (`probLog` `5..12`), baked `BatchO1` LUTs, `RevLsbBitWriter`, safe 16-step decode loop |
 | `zph_table.d` | `O(alphabet)` frequency normalization and byte-aligned single/multi-table (`1..16`) serialization/parsing |
 | `zph_extrabits.d` | Safe-chunked 64-bit forward LSB-first `ExtraBitsWriter` and `ExtraBitsReader` (`pos + 16 <= src.length`) |
-| `zph_v2_rmf.d` | 2-stage deterministic compact `uint32[n]` Radix Match Finder (`L4..L9`) and SWAR match search |
+| `zph_v2_rmf.d` | 2-stage deterministic compact `uint32[n]` Radix Match Finder (`L5..L9`) and SWAR match search |
 | `zph_v2_opt.d` | Optimal DP parser (`1-arrival`/`2-arrival`), lazy reps, `match + 1 lit + rep0`, fast-bypass probe, adaptive block splitter |
 | `zph_v2_enc.d` | Single-frame ZPH v2 encoder, level presets (`v2LevelConfig`), literal/sequence mode selection, table reuse |
 | `zph_v2_dec.d` | Single-frame ZPH v2 decoder, frame inspector (`zphV2InspectFrame`), Stage A/B helpers |

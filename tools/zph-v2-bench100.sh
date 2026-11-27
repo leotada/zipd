@@ -10,6 +10,7 @@
 # Usage:
 #   tools/zph-v2-bench100.sh
 #   ZIPD=path/to/ldc-zipd tools/zph-v2-bench100.sh
+#   THREADS=4 tools/zph-v2-bench100.sh   (default: up to 8)
 set -eu
 
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -50,7 +51,7 @@ TMP = os.environ["TMP_DIR"]
 SRC = os.path.join(TMP, "corpus-100m.bin")
 SZ = os.path.getsize(SRC)
 MB = SZ / (1024 * 1024)
-MAXT = str(os.cpu_count() or 8)
+MAXT = os.environ.get("THREADS") or str(min(os.cpu_count() or 8, 8))
 print(f"Corpus: {SZ} B ({MB:.2f} MiB), CPUs={MAXT}\n")
 
 def timed(cmd, stdout=subprocess.PIPE):
@@ -86,9 +87,9 @@ for label, args, threads_list in [
 if shutil.which("zstd"):
     for label, zargs in [
         ("zstd -3 (1T)", ["-3", "-T1"]),
-        (f"zstd -3 ({MAXT}T)", ["-3", "-T0"]),
-        (f"zstd -9 ({MAXT}T)", ["-9", "-T0"]),
-        (f"zstd -19 ({MAXT}T)", ["-19", "-T0"]),
+        (f"zstd -3 ({MAXT}T)", ["-3", f"-T{MAXT}"]),
+        (f"zstd -9 ({MAXT}T)", ["-9", f"-T{MAXT}"]),
+        (f"zstd -19 ({MAXT}T)", ["-19", f"-T{MAXT}"]),
     ]:
         out = os.path.join(TMP, "out.zst")
         dec = os.path.join(TMP, "dec.bin")
@@ -103,8 +104,8 @@ if shutil.which("zstd"):
 if shutil.which("xz"):
     for label, xargs in [
         ("xz -6 (1T)", ["-6", "-T1"]),
-        (f"xz -6 ({MAXT}T)", ["-6", "-T0"]),
-        (f"xz -9 ({MAXT}T)", ["-9", "-T0"]),
+        (f"xz -6 ({MAXT}T)", ["-6", f"-T{MAXT}"]),
+        (f"xz -9 ({MAXT}T)", ["-9", f"-T{MAXT}"]),
     ]:
         out = os.path.join(TMP, "out.xz")
         dec = os.path.join(TMP, "dec.bin")
@@ -115,8 +116,8 @@ if shutil.which("xz"):
         with open(dec, "wb") as fh:
             t_dec1, _ = timed(["xz", "-d", "-T1", "-c", out], stdout=fh)
         with open(dec, "wb") as fh:
-            t_decm, _ = timed(["xz", "-d", "-T0", "-c", out], stdout=fh)
-        t_null, _ = timed(["xz", "-d", "-T0", "-c", out], stdout=subprocess.DEVNULL)
+            t_decm, _ = timed(["xz", "-d", f"-T{MAXT}", "-c", out], stdout=fh)
+        t_null, _ = timed(["xz", "-d", f"-T{MAXT}", "-c", out], stdout=subprocess.DEVNULL)
         csz = os.path.getsize(out)
         print(f"{label:<30}          : {csz:>10} B ({100.0*csz/SZ:5.2f}%) | enc={MB/t_enc:6.2f} MiB/s | dec 1T={MB/t_dec1:6.1f} {MAXT}T={MB/t_decm:6.1f} /dev/null={MB/t_null:6.1f} MiB/s")
 
@@ -124,7 +125,7 @@ if shutil.which("7z"):
     for label, mx in [("7z -mx=6 (MT)", "-mx=6"), ("7z -mx=9 (MT)", "-mx=9")]:
         out = os.path.join(TMP, "out.7z")
         if os.path.exists(out): os.remove(out)
-        t_enc, _ = timed(["7z", "a", mx, "-mmt=on", "-bd", out, SRC])
+        t_enc, _ = timed(["7z", "a", mx, f"-mmt={MAXT}", "-bd", out, SRC])
         t_tst, _ = timed(["7z", "t", "-bd", out])
         csz = os.path.getsize(out)
         print(f"{label:<30}          : {csz:>10} B ({100.0*csz/SZ:5.2f}%) | enc={MB/t_enc:6.2f} MiB/s | test={MB/t_tst:6.1f} MiB/s")

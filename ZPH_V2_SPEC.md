@@ -376,19 +376,24 @@ while (lk + 16 <= qSteps && lBytePos + 136 <= stream.length)
    - Antes de rodar RMF/DP num bloco, amostra 4 fatias de 1 KiB: se a entropia Order-0 > `7,95 bits/byte`, um probe rápido de hash de 4B encontra `< 1%` de colisões e `Delta` não reduz a entropia, emite `ZphBlock.raw` imediatamente em microssegundos.
 2. **Heurística BCJ à Prova de Falsos Positivos:**
    - Só ativa `BCJ x86-64` num bloco se a densidade de sítios `E8/E9 .. 00/FF` ≥ 1/256B **e** um *hash sketch* de 1024 entradas mostrar que os alvos convertidos `d25` têm mais colisões (menor entropia) que os deslocamentos originais `v25` (protege UTF-16 e tabelas de zeros).
-3. **Match Finders:** Row-based SWAR + `head2[65536]` (L1–L3) e **RMF paralelo em 2 estágios** + `head2[65536]` (L4–L9).
-4. **Optimal Parser (L4–L9):** Lazy `reps`, **2-arrival DP** + lookahead `match + 1 lit + rep0`, sem truncar `niceLen`, normalização $O(\text{alphabet})$, passes intermediários só-custo, zero alocação GC no hot path e `speedBias`.
+3. **Match Finders:** tabelas e cadeias de hash (L1–L3), **árvore binária local por Sync Group** (L4) e **RMF paralelo em 2 estágios** + `head2[65536]` (L5–L9). A árvore compara até `niceLen` ou o fim dos dados e limita ao bloco apenas o comprimento emitido; truncar a comparação no fim do bloco quebra a ordem dos nós.
+4. **Optimal Parser (L4–L9):** Lazy `reps`, DP **1-arrival** (L4) ou **2-arrival** (L5–L9) + lookahead `match + 1 lit + rep0`, sem truncar `niceLen`, normalização $O(\text{alphabet})$, passes intermediários só-custo, zero alocação GC no hot path e `speedBias`.
 
 ### 10.4. Tabela de Níveis
 
-| Nível | Window | Sync Group | Match Finder | Parser | Recursos Principais |
-|---:|---|---|---|---|---|
-| **1–2** | 1–2 MiB | 2 MiB | Row SWAR | greedy / lazy1 | Batch (`order0`/`subAll`), bypass incomprimível, BCJ, `repeat` |
-| **3** | 4 MiB | 4 MiB | Row SWAR + `head2` | lazy2 | + `subFirst`, `ofCtx`, `align`, `pos4` |
-| **4–5** | 8–16 MiB | 4 MiB | RMF (raso, paralelo) | Optimal 1-pass (1-arrival) | + `batchO1`, `mlCtx`, block split, Delta |
-| **6** *(default)* | 32 MiB | 4 MiB | RMF (paralelo) | Optimal 2-pass (2-arrival) | + `ctxMap` custom, `match+lit+rep0` |
-| **7–8** | 64 MiB | 8 MiB | RMF (profundo, paralelo) | Optimal 2-pass (2-arrival) | + tries adaptativos (só-custo) |
-| **9** | 128–256 MiB | 16 MiB | RMF (máximo, paralelo) | Optimal 2–3 passes (2-arrival) | Todos os modos (`--max-ratio` habilita `inlineO1`/`inlineRef`) |
+Presets de `v2LevelConfig`; são parâmetros do encoder e não alteram o formato.
+
+| Nível | Window | Sync Group | Match Finder | Parser | `niceLen` / `sufLen` |
+|---:|---|---|---|---|---:|
+| **1** | 4 MiB | 4 MiB | hash 2-slot | greedy | 64 / - |
+| **2** | 2 MiB | 2 MiB | hash chain | lazy1 | 64 / - |
+| **3** *(default)* | 4 MiB | 2 MiB | hash chain + `head2` | lazy2 | 64 / - |
+| **4** | 8 MiB (árvore: 2 MiB) | 4 MiB | árvore binária local, warm-up de 512 KiB | optimal 1-pass (1-arrival) | 64 / 64 |
+| **5** | 16 MiB | 2 MiB | RMF (4/3 passos) | optimal 2-pass (2-arrival) | 96 / 48 |
+| **6** | 32 MiB | 2 MiB | RMF (4/3 passos) | optimal 2-pass (2-arrival) | 128 / 64 |
+| **7** | 64 MiB | 4 MiB | RMF (16/12 passos) | optimal 2-pass (2-arrival) | 192 / 64 |
+| **8** | 64 MiB | 4 MiB | RMF (20/16 passos) | optimal 2-pass (2-arrival) | 192 / 64 |
+| **9** | 256 MiB | 4 MiB | RMF (24/20 passos) | optimal 2-pass, 2 tries | 256 / 64 |
 
 ---
 

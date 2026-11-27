@@ -4,13 +4,13 @@
 #
 # Usage:
 #   tools/zph-levels-bench.sh
-#   ZIPD=path/to/zipd LEVELS="4 5 6" THREADS=16 CORPUS_DIR=/tmp/c tools/zph-levels-bench.sh
+#   ZIPD=path/to/zipd LEVELS="4 5 6" THREADS=4 CORPUS_DIR=/tmp/c tools/zph-levels-bench.sh
 set -eu
 
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 export ZIPD="${ZIPD:-$ROOT_DIR/packages/compress-cli/zipd}"
 export LEVELS="${LEVELS:-1 2 3 4 5 6 7 8 9}"
-export THREADS="${THREADS:-$(nproc)}"
+export THREADS="${THREADS:-$(($(nproc) < 8 ? $(nproc) : 8))}"
 DATA_DIR="$ROOT_DIR/tools/benchmark-data"
 
 if [[ ! -x "$ZIPD" ]]; then

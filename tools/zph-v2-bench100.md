@@ -39,3 +39,31 @@
 | **ZPH v2 `-L1` (1T / 16T)** | 24,208,132 B | 23.09% | 76.63 / **256.37** MiB/s | 1T: 343.1 / 16T: 371.0 MiB/s | 1T: 435.6 / 16T: 494.6 MiB/s |
 | **`zstd -9` (16T)** | 24,296,816 B | 23.17% | 263.66 MiB/s | 1,352.3 MiB/s | 1,847.1 MiB/s |
 | **`zstd -3` (1T / 16T)** | 25,595,309 B | 24.41% | 491.16 / 1,298.95 MiB/s | 1T: 1,322.3 / 16T: 1,406.3 MiB/s | 16T: 1,803.3 MiB/s |
+
+## L4–L9 retuning (2026-11-27)
+
+AMD Ryzen 7 5700X, LDC 1.43 release, 8 threads. "Before" is commit `355000d`. L1–L3 produce identical output. Decompression is unchanged.
+
+`mixed-128m.log` (128 MiB):
+
+| Level | Size before | Size after | Compress before | Compress after |
+|---:|---:|---:|---:|---:|
+| 4 | 2,793,681 B | 2,852,718 B (+2.1%) | 7.8 MiB/s | 45 MiB/s |
+| 5 | 2,875,953 B | 2,116,292 B (-26.4%) | 4.1 MiB/s | 11.0 MiB/s |
+| 6 | 2,244,148 B | 2,097,575 B (-6.5%) | 7.1 MiB/s | 10.5 MiB/s |
+| 7 | 2,777,380 B | 2,096,967 B (-24.5%) | 3.8 MiB/s | 9.1 MiB/s |
+| 8 | 2,767,468 B | 2,094,516 B (-24.3%) | 3.8 MiB/s | 9.1 MiB/s |
+| 9 | 2,590,689 B | 1,882,485 B (-27.3%) | - | 7.2 MiB/s |
+
+100 MiB mixed corpus:
+
+| Level | Size before | Size after |
+|---:|---:|---:|
+| 4 | 22,819,216 B | 22,978,025 B (+0.7%) |
+| 5 | 22,653,250 B | 22,477,166 B (-0.8%) |
+| 6 | 22,495,231 B | 22,459,540 B (-0.2%) |
+| 7 | 22,598,569 B | 22,446,201 B (-0.7%) |
+| 8 | 22,595,003 B | 22,429,898 B (-0.7%) |
+| 9 | 22,532,244 B | 22,333,716 B (-0.9%) |
+
+On 30 MiB of ELF binaries and 20 MiB of text, L5–L9 sizes move by under 1% in either direction. Per-level runs: `tools/zph-levels-bench.sh`.

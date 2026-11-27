@@ -35,7 +35,7 @@ this with a `grep` check.
     code tables, batch bit flushing, and custom GC integration ([`symgc`](https://github.com/leotada/symgc)).
   - Supports `--codec zstd`, `.zst` auto-detection, `--level 1..9`, `--threads N`,
     and full bidirectional interoperability with stock `zstd` / `unzstd`.
-- **ZPH (`zipd` hybrid format, v1/v2)**: ZPH v2 encoder (`BCJ`/`Delta`, 4-state Forward-LSB tANS, 2-stage RMF, optimal DP, intra-frame Sync Groups + `SIDX` MT), v1+v2 decoder, CLI. See [ZPH](#zph-native-hybrid-format-v2), [`ZPH.md`](ZPH.md), [`ZPH_V2_SPEC.md`](ZPH_V2_SPEC.md), and [`ZPH_FORMAT.md`](ZPH_FORMAT.md).
+- **ZPH (`zipd` hybrid format, v1/v2)**: ZPH v2 encoder (`BCJ`/`Delta`, 4-state Forward-LSB tANS, local binary tree / 2-stage RMF, optimal DP, intra-frame Sync Groups + `SIDX` MT), v1+v2 decoder, CLI. See [ZPH](#zph-native-hybrid-format-v2), [`ZPH.md`](ZPH.md), [`ZPH_V2_SPEC.md`](ZPH_V2_SPEC.md), and [`ZPH_FORMAT.md`](ZPH_FORMAT.md).
 
 ## Zstandard baseline
 
@@ -96,11 +96,11 @@ Summary of ZPH v2 highlights:
 - **Unified 4-state Forward-LSB tANS:** `probLog` `5..12` (LUT families bounded to `<= 16 KiB` for L1d cache), pre-baked `BatchO1` `ctxMap` transitions, and safe 64-bit forward `ExtraBits` + wildcopy `copyMatch`.
 - **Bijective pre-filters:** `BCJ x86-64` (with cooldown & hash-sketch false-positive guard), `BCJ ARM64`, and `Delta-1/2/4/8` in pre-LZ space.
 - **Deterministic multi-threading & `SIDX`:** Fixed **Sync Groups** (`syncPoint`) keep the full LZ window while enabling intra-frame parallel encode/decode that is **100% bit-identical (`1T == 16T`)**, paired with an `SIDX` seek index footer and a `--max-memory` decompression governor (default `2 GiB`).
-- **Match finding & optimal parsing:** Row SWAR + `head2` (`L1..L3`), 2-stage compact deterministic RMF + 1-pass/2-pass optimal DP (`L4..L9`), fast-bypass for incompressible blocks, and adaptive block splitting.
+- **Match finding & optimal parsing:** hash tables/chains (`L1..L3`), local binary tree + 1-pass optimal DP (`L4`), 2-stage compact deterministic RMF + 2-pass optimal DP (`L5..L9`), fast-bypass for incompressible blocks, and adaptive block splitting.
 
 ### Results (Official 100 MiB Benchmark)
 
-Measured on [`tools/zph-v2-bench100.sh`](tools/zph-v2-bench100.sh) (`104,857,600 B` mixed corpus; AMD Ryzen 7 5700X, LDC 1.43 `-O3 -release -mcpu=native -preview=dip1000`; full table in [`tools/zph-v2-bench100.md`](tools/zph-v2-bench100.md)):
+Measured on [`tools/zph-v2-bench100.sh`](tools/zph-v2-bench100.sh) (`104,857,600 B` mixed corpus; AMD Ryzen 7 5700X, LDC 1.43 `-O3 -release -mcpu=native -preview=dip1000`; full table in [`tools/zph-v2-bench100.md`](tools/zph-v2-bench100.md); the `-L6` figures here and below predate the `L4..L9` retuning recorded in that file):
 
 | Tool / Preset | Size | Ratio | Compress | Decompress / Verify (`test`) |
 |---|---:|---:|---:|---:|
