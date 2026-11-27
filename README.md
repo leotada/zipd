@@ -35,8 +35,7 @@ this with a `grep` check.
     code tables, batch bit flushing, and custom GC integration ([`symgc`](https://github.com/leotada/symgc)).
   - Supports `--codec zstd`, `.zst` auto-detection, `--level 1..9`, `--threads N`,
     and full bidirectional interoperability with stock `zstd` / `unzstd`.
-- **ZPH — experimental hybrid format**: encoder, decoder, CLI. See
-  [ZPH](#zph-experimental-hybrid-format) below and `ZPH_FORMAT.md`.
+- **ZPH (`zipd` hybrid format, v1/v2)**: ZPH v2 encoder (`BCJ`/`Delta`, 4-state Forward-LSB tANS, 2-stage RMF, optimal DP, intra-frame Sync Groups + `SIDX` MT), v1+v2 decoder, CLI. See [ZPH](#zph-native-hybrid-format-v2), [`ZPH.md`](ZPH.md), [`ZPH_V2_SPEC.md`](ZPH_V2_SPEC.md), and [`ZPH_FORMAT.md`](ZPH_FORMAT.md).
 
 ## Zstandard baseline
 
@@ -85,74 +84,39 @@ fuzzing it accepted no input that libzstd rejected.
 are now emitted too. zstd's `fast`, `dfast` and binary-tree finders are not
 ported: levels that use them run zipd's hash chain with the same table sizes.
 
-## ZPH (experimental hybrid format)
+## ZPH (native hybrid format, v2)
 
-ZPH is a format of this project, not a standard: only zipd reads it, and
-version 1 may still change. It keeps zstd's design (LZ sequences, tANS
-tables sent per block and static within it) and adds what gives LZMA most
-of its ratio, without LZMA's bit-adaptive range coder: sub-literals
-(`L - byte[pos - rep0]`), several literal tables chosen by a cheap context,
-four interleaved tANS states, four repeat offsets with one-byte rep0
-matches, offset and length tables chosen by context, entropy-coded low
-offset bits, and optimal parsing over a binary-tree match finder. The full
-specification is `ZPH_FORMAT.md`.
+ZPH is a native format of this project (`zipd` is the only tool that reads and writes it). Its current encoder writes **ZPH v2** ([`ZPH_V2_SPEC.md`](ZPH_V2_SPEC.md)), while the decoder seamlessly reads both ZPH v1 ([`ZPH_FORMAT.md`](ZPH_FORMAT.md)) and ZPH v2 streams.
+
+For a complete guide to the design, compression levels, filters, tANS engine, multi-threading, and benchmarks, see **[`ZPH.md`](ZPH.md)**.
+
+Summary of ZPH v2 highlights:
+
+- **256 MiB sliding window & rich LZ model:** `7` repeat offsets with RFC 8878-style `ll == 0` shift, LZMA-style `subFirst` literal delta, `subAll`, conditional `ML`/`OF` tables, `Align` nibbles, and up to `1 MiB` blocks.
+- **Unified 4-state Forward-LSB tANS:** `probLog` `5..12` (LUT families bounded to `<= 16 KiB` for L1d cache), pre-baked `BatchO1` `ctxMap` transitions, and safe 64-bit forward `ExtraBits` + wildcopy `copyMatch`.
+- **Bijective pre-filters:** `BCJ x86-64` (with cooldown & hash-sketch false-positive guard), `BCJ ARM64`, and `Delta-1/2/4/8` in pre-LZ space.
+- **Deterministic multi-threading & `SIDX`:** Fixed **Sync Groups** (`syncPoint`) keep the full LZ window while enabling intra-frame parallel encode/decode that is **100% bit-identical (`1T == 16T`)**, paired with an `SIDX` seek index footer and a `--max-memory` decompression governor (default `2 GiB`).
+- **Match finding & optimal parsing:** Row SWAR + `head2` (`L1..L3`), 2-stage compact deterministic RMF + 1-pass/2-pass optimal DP (`L4..L9`), fast-bypass for incompressible blocks, and adaptive block splitting.
+
+### Results (Official 100 MiB Benchmark)
+
+Measured on [`tools/zph-v2-bench100.sh`](tools/zph-v2-bench100.sh) (`104,857,600 B` mixed corpus; AMD Ryzen 7 5700X, LDC 1.43 `-O3 -release -mcpu=native -preview=dip1000`; full table in [`tools/zph-v2-bench100.md`](tools/zph-v2-bench100.md)):
+
+| Tool / Preset | Size | Ratio | Compress | Decompress / Verify (`test`) |
+|---|---:|---:|---:|---:|
+| **`ZPH v2 -L6` (auto 16m, 16T)** | **22,483,514 B** | **21.44%** | 9.89 MiB/s | Dec `571.1 MiB/s` · Test `906.6 MiB/s` |
+| `xz -9` (LZMA2, 16T) | 22,562,296 B | 21.52% | 4.38 MiB/s | Dec `328.3 MiB/s` |
+| `zstd -19` (16T) | 23,267,452 B | 22.19% | 4.20 MiB/s | Dec `1,100.6 MiB/s` |
+| **`ZPH v2 -L3` (`1T / 16T`)** | **23,814,281 B** | **22.71%** | `52.86 / 206.35 MiB/s` | Dec `587.5 MiB/s` · Test `1,113.9 MiB/s` |
+| **`ZPH v2 -L1` (`1T / 16T`)** | **24,493,355 B** | **23.36%** | `77.98 / 323.81 MiB/s` | Dec `616.4 MiB/s` · Test `1,133.1 MiB/s` |
+| `zstd -3` (`1T / 16T`) | 25,599,789 B | 24.41% | `520.81 / 1,317.54 MiB/s` | Dec `1,420.1 MiB/s` |
 
 ```sh
 zipd compress data.bin -o data.bin.zph            # .zph implies --codec zph
-zipd compress data.bin --codec zph --level 9 --threads 1 --stdout > data.zph
-zipd decompress data.bin.zph -o data.bin
+zipd compress data.bin --codec zph --level 3 -o data.zph
+zipd decompress --max-memory 2G data.bin.zph -o data.bin
 zipd info data.bin.zph
 ```
-
-Levels 1-3 use a hash chain (greedy and lazy), 4-9 the optimal parser;
-6 is the default. Every frame carries an XXH64 of its content.
-
-### Results
-
-One thread, `tools/zph-benchmark.sh` on 40 MB of source code, binaries and
-logs and 15 MB of mixed data (AMD Ryzen 7 5700X; zipd built with DMD 2.114.0,
-`-O -release -inline`; LDC has not been measured). Compressed bytes:
-
-| Input | zph -6 | zph -9 | zipd zstd -9 | zstd -19 | xz -6 | xz -9 |
-|---|---:|---:|---:|---:|---:|---:|
-| source, 40 MB | 4,720,488 | 4,588,023 | 5,445,933 | 4,671,087 | 4,545,264 | 4,456,220 |
-| binaries, 40 MB | 5,565,691 | 5,440,422 | 6,812,317 | 5,897,968 | 4,999,880 | 4,995,936 |
-| logs, 40 MB | 794,546 | 722,759 (`-7`: 688,404) | 1,008,509 | 926,161 | 669,012 | 601,376 |
-| mixed, 15 MB | 7,015,362 | 6,955,993 | 7,212,914 | 7,044,825 | 6,897,800 | 6,898,468 |
-
-Time for 40 MB of binaries:
-
-| | zph -6 | zph -9 | zstd -19 | xz -6 |
-|---|---:|---:|---:|---:|
-| Compression | 26.0 s | 51.4 s | 13.8 s | 12.1 s |
-| Decompression | 0.26 s | 0.29 s | 0.06 s | 0.22 s |
-
-What this shows:
-
-- At level 9 ZPH beats `zstd -19` on every input: 22% smaller on logs (26%
-  at level 7), 8% on binaries, 1-2% on source and mixed data. It stays
-  about 1% above `xz -6` on source and mixed data, 3% on logs (level 7)
-  and 9% on binaries.
-- Decompression runs at 150-330 MB/s, 10-40% slower than zipd's own zstd
-  decoder. The gap to `zstd(1)` is mostly that of the decoder
-  implementation (portable `@safe` D, no SIMD). It is close to `xz` on
-  source and binaries and two to three times slower on logs.
-- Compression is slow: 2-4 times slower than `xz -6` (10 times at level 9
-  on logs). Match finding takes about 55% of the time and the optimal
-  parser 25%.
-- Level 9 is the best on source, binaries and mixed data, but on logs
-  level 7 is about 5% smaller: past a match length of 64 the parser
-  settles into worse parses there.
-
-With several threads each chunk is an independent frame, so the window
-never exceeds `--chunk-size`. With the default 1 MiB chunks, 40 MB of
-binaries come out 3% larger than with `--threads 1`; `--chunk-size 16m`
-keeps the threads and loses nothing.
-
-Not implemented yet: a radix match finder, BCJ/delta filters for
-executables, and reuse of tables across blocks.
-
-> **Update (ZPH v2):** `ZPH_V2_SPEC.md` is now implemented (4-state Forward-LSB tANS, bijective BCJ/Delta filters, table reuse, 2-stage deterministic RMF, intra-frame Sync Groups, and `SIDX` MT). See the official 100 MiB benchmark scenario in [`tools/zph-v2-bench100.sh`](tools/zph-v2-bench100.sh) and [`tools/zph-v2-bench100.md`](tools/zph-v2-bench100.md).
 
 ## Benchmarks: zipd vs Native C Tools (zstd, gzip, pigz)
 
@@ -311,7 +275,8 @@ zipd info       <input>
 | `--level N`         | Level `1..9` (default `6` gzip and zph, `3` zstd). Ignored with `--store`. |
 | `--codec NAME`      | `deflate`/`gzip` (default), `zstd` or `zph`; `.zst`/`.zph` outputs imply theirs. |
 | `--threads N`       | Worker count `0..128`; `0` = auto (default).                       |
-| `--chunk-size SIZE` | Independent block size, e.g. `256k`, `1MiB`; at most 1 GiB.        |
+| `--chunk-size SIZE` | Independent frame/member size, e.g. `256k`, `16m`; auto (`1 MiB` gzip/zstd, `16–64 MiB` ZPH), at most 1 GiB. |
+| `--max-memory SIZE` | Multi-threaded decompression memory budget (default `2 GiB`, e.g. `512m`, `4G`). |
 | `--store`           | Store without compressing.                                         |
 | `--stdout`          | Write to stdout (mutually exclusive with `-o`).                    |
 | `--force`           | Overwrite output if it already exists.                             |
@@ -410,12 +375,16 @@ zipd compress notes.txt --stdout > notes.txt.gz
     compress-cli/           # `zipd` executable
   tests/
     compose.yml             # Podman service for full validation
-  ZPH_FORMAT.md             # ZPH format specification
+  ZPH.md                    # ZPH guide, levels, architecture & benchmarks
+  ZPH_V2_SPEC.md            # ZPH v2 detailed specification (pt-BR)
+  ZPH_FORMAT.md             # ZPH v1 format specification
   tools/
     interop-test.sh         # gzip <-> zipd round-trip matrix
-    zph-benchmark.sh        # ZPH vs zipd zstd, zstd(1) and xz(1)
+    zph-benchmark.sh        # ZPH v1 vs zipd zstd, zstd(1) and xz(1)
+    zph-v2-bench100.sh      # official 100 MiB ZPH v2 vs zstd/xz/7z benchmark
+    zph-v2-bench100.md      # recorded 100 MiB benchmark results
 ```
 
-The ZPH codec is `zph_format.d` (codes, varints), `zph_ans.d` (tANS tables
-and prices), `zph_match.d` (hash chain and binary tree), `zph_enc.d` and
-`zph_dec.d` in `packages/compressor/source/zipd/compressor/`.
+In `packages/compressor/source/zipd/compressor/`, ZPH is implemented across:
+- **ZPH v2:** `zph_v2_format.d` (frames, blocks, `SIDX`, `copyMatch`), `zph_v2_filters.d` (`BCJ`/`Delta`), `zph_tans.d` (4-state Forward-LSB tANS), `zph_table.d` (table normalization/coding), `zph_extrabits.d` (64-bit extra bits), `zph_v2_rmf.d` (2-stage deterministic RMF), `zph_v2_opt.d` (DP optimal parser, block splitter, bypass), `zph_v2_enc.d` (encoder & presets), `zph_v2_dec.d` (decoder & frame inspect), `zph_v2_mt.d` (Sync Group / `SIDX` MT + `maxMemory` governor), and `xxhash.d` (`XXH64`).
+- **ZPH v1 & shared dispatch:** `zph_format.d`, `zph_ans.d`, `zph_match.d`, `zph_enc.d`, and `zph_dec.d`.
