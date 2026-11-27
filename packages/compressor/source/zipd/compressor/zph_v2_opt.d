@@ -395,7 +395,12 @@ struct V2BinTree
         if (searchLim < 4 || pos + 4 > data.length)
             return n;
 
-        immutable uint treeLim = cast(uint) searchLim;
+        // Tree ordering must not depend on where the block ends, so nodes are
+        // compared up to `niceLen` or end of data; only reported lengths are
+        // clamped to the block.
+        immutable size_t dataLeft = data.length - pos;
+        immutable uint treeLim = cast(uint)(niceLen < dataLeft ? niceLen : dataLeft);
+        immutable uint outLim = cast(uint) searchLim;
         immutable uint h = hash4Tree(data, pos, hashLog);
         size_t cur = head[h];
         head[h] = cast(uint) pos;
@@ -421,10 +426,11 @@ struct V2BinTree
                     len += zphCommonLen(data, cur + len, pos + len,
                         treeLim - len);
 
-                if (len > maxLen)
+                immutable uint outLen = len < outLim ? len : outLim;
+                if (outLen > maxLen)
                 {
-                    maxLen = len;
-                    record(len, pos - cur);
+                    maxLen = outLen;
+                    record(outLen, pos - cur);
                 }
                 if (len >= treeLim)
                 {
@@ -1419,4 +1425,37 @@ size_t optimalParseV2(
     }
     assert(verifyP <= logPattern.length);
     assert(replayReps == endReps);
+}
+
+@safe unittest
+{
+    // Regression: many short blocks over one shared tree. Truncating tree
+    // comparisons at each block end used to break node ordering and later
+    // emit matches whose bytes differ.
+    auto data = new ubyte[200_000];
+    uint x = 0x2545F491u;
+    foreach (ref b; data)
+    {
+        x = x * 1664525u + 1013904223u;
+        b = cast(ubyte)('a' + (x >> 16) % 3);
+    }
+
+    V2BinTree bt;
+    uint[] h, h2, h3, s, mStart;
+    V2Match[] mList;
+    bt.setup(data.length, 14, 18, 24, h, h2, h3, s);
+    for (size_t bs = 0; bs < data.length; bs += 997)
+    {
+        immutable size_t be = bs + 997 < data.length ? bs + 997 : data.length;
+        collectV2BlockMatches(bt, data, bs, be, 64, h, h2, h3, s, mStart, mList);
+        foreach (pos; bs .. be)
+        {
+            foreach (m; mList[mStart[pos - bs] .. mStart[pos - bs + 1]])
+            {
+                assert(m.dist > 0 && m.dist <= pos && pos + m.len <= be);
+                assert(data[pos .. pos + m.len]
+                    == data[pos - m.dist .. pos - m.dist + m.len]);
+            }
+        }
+    }
 }
