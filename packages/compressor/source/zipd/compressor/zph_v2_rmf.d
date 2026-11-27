@@ -740,10 +740,13 @@ void collectV2BlockMatchesRmf(
             immutable uint c2 = head2[h2];
             head2[h2] = cast(uint) pos;
 
-            // Fast-skip inside long 1-byte RLE runs without walking chain4/RMF
+            // Fast-skip inside long 1-byte RLE runs without walking chain4/RMF.
+            // `prevRunLen >= searchLim` guarantees `searchLim - 1` bytes match `data[pos]`;
+            // checking `data[pos + searchLim - 1]` ensures we never overshoot the run end.
             if (prevRunLen >= searchLim && searchLim >= 4 && c2 == cast(uint)(pos - 1)
                 && pos > blockStart && (rmfTable[pos] >> v2RmfLenShift) == 14
-                && (rmfTable[pos] & v2RmfPosMask) == cast(uint)(pos - 1))
+                && (rmfTable[pos] & v2RmfPosMask) == cast(uint)(pos - 1)
+                && data[pos + searchLim - 1] == data[pos])
             {
                 if (pos + 3 <= data.length)
                 {
@@ -760,7 +763,7 @@ void collectV2BlockMatchesRmf(
                 immutable uint runL = cast(uint) searchLim;
                 tmp[0] = V2Match(runL, 1);
                 n = 1;
-                prevRunLen = runL - 1;
+                prevRunLen = runL;
             }
             else
             {
@@ -916,4 +919,43 @@ void collectV2BlockMatchesRmf(
         assert(buf[prev .. prev + 4] == buf[p .. p + 4]);
     }
     assert(linked > 50_000);
+}
+
+@safe unittest
+{
+    // Regression: RLE fast-skip in `collectV2BlockMatchesRmf` must never
+    // overshoot by 1 byte when `prevRunLen == niceLen` and the run ends.
+    auto buf = new ubyte[256];
+    buf[0 .. 100] = 0xAA;
+    buf[100 .. 165] = 0x00; // 65 zeros: at pos=101, prevRunLen=64 (at pos=100)
+    buf[165] = 0xD0;        // ends at pos=165 (64th byte from pos=102!)
+    buf[166 .. $] = 0x55;
+
+    V2BlockSpan[1] spans = [V2BlockSpan(0, buf.length, false)];
+    auto rmf = new uint[buf.length];
+    buildV2Rmf(buf, spans[], rmf, 1u << 20, 12, 64, 1);
+
+    auto h2 = new uint[65_536];
+    auto h3 = new uint[65_536];
+    auto h4 = new uint[65_536];
+    auto c4 = new uint[262_144];
+    h2[] = v2OptNoPos;
+    h3[] = v2OptNoPos;
+    h4[] = v2OptNoPos;
+    uint[] mStart;
+    V2Match[] mList;
+
+    collectV2BlockMatchesRmf(buf, 0, buf.length, rmf, 1u << 20, 64, 6, 4,
+        h2, h3, h4, c4, mStart, mList, 64);
+
+    foreach (pos; 0 .. buf.length)
+    {
+        foreach (mi; mStart[pos] .. mStart[pos + 1])
+        {
+            immutable m = mList[mi];
+            assert(m.dist > 0 && m.dist <= pos);
+            assert(pos + m.len <= buf.length);
+            assert(buf[pos .. pos + m.len] == buf[pos - m.dist .. pos - m.dist + m.len]);
+        }
+    }
 }
