@@ -24,7 +24,8 @@ import zipd.compressor.deflate_enc_huffman :
 import zipd.compressor.deflate_dec : deflateDecodeToSink;
 import zipd.compressor.gzip : writeGzipHeader, writeGzipTrailer,
     parseGzipHeader, parseGzipTrailer;
-import zipd.compressor.scheduler : compressMultiMember, effectiveThreads;
+import zipd.compressor.scheduler : compressMultiMemberWithReader, effectiveThreads;
+import zipd.compressor.tar : TarPacker, TarExtractor;
 import zipd.compressor.zstd_enc : ZstdEncContext, zstdEncodeFrameWithContext,
     zstdEncodeBound;
 import zipd.compressor.zstd_dec : zstdDecodeToSink;
@@ -213,11 +214,31 @@ Result!CompressionStats compressToStdout(string inputPath,
     return compressWith(inputPath, settings, (produce) => withStdout(produce));
 }
 
+/// Compress directory `dirPath` as a USTAR `.tar` stream into `outputPath`.
+Result!CompressionStats compressDirectory(string dirPath,
+                                          string outputPath,
+                                          CompressionSettings settings) @safe
+{
+    return compressDirectoryWith(dirPath, settings, (produce) =>
+        withOutput(outputPath, produce));
+}
+
+/// Compress directory `dirPath` as a USTAR `.tar` stream to standard output.
+Result!CompressionStats compressDirectoryToStdout(string dirPath,
+    CompressionSettings settings) @safe
+{
+    return compressDirectoryWith(dirPath, settings, (produce) => withStdout(produce));
+}
+
+private struct InputSource
+{
+    Result!(ubyte[]) delegate(size_t limit) @safe readUpToFn;
+    Result!size_t delegate(ubyte[] dst) @safe readIntoFn;
+}
+
 private alias Produce = Result!CompressionStats delegate(ref File) @safe;
 
-private Result!CompressionStats compressWith(string inputPath,
-    CompressionSettings settings,
-    scope Result!CompressionStats delegate(scope Produce) @safe run) @safe
+private Result!CompressionStats validateCompressSettings(ref CompressionSettings settings) @safe
 {
     auto norm = normalize(settings);
     if (!norm.ok)
@@ -233,31 +254,69 @@ private Result!CompressionStats compressWith(string inputPath,
         && settings.mode != CompressMode.deflate)
         return failure!CompressionStats(ErrorKind.unsupported,
             "unknown compression mode");
+    return success(CompressionStats.init);
+}
+
+private Result!CompressionStats compressWith(string inputPath,
+    CompressionSettings settings,
+    scope Result!CompressionStats delegate(scope Produce) @safe run) @safe
+{
+    auto v = validateCompressSettings(settings);
+    if (!v.ok)
+        return v;
 
     File inFile;
     const e = openInput(inputPath, inFile);
     if (!e.ok)
         return failure!CompressionStats(e.kind, e.message);
-    return run((ref File o) => compressStream(inFile, o, settings, inputPath));
+    InputSource src = InputSource(
+        (size_t limit) => readUpTo(inFile, limit),
+        (ubyte[] dst) @safe {
+            try
+                return success(readInto(inFile, dst).length);
+            catch (Exception)
+                return failure!size_t(ErrorKind.io, "read failed");
+        }
+    );
+    return run((ref File o) => compressStream(src, o, settings, inputPath));
 }
 
-private Result!CompressionStats compressStream(ref File inFile,
+private Result!CompressionStats compressDirectoryWith(string dirPath,
+    CompressionSettings settings,
+    scope Result!CompressionStats delegate(scope Produce) @safe run) @safe
+{
+    auto v = validateCompressSettings(settings);
+    if (!v.ok)
+        return v;
+
+    TarPacker packer;
+    const pe = TarPacker.open(dirPath, packer);
+    if (!pe.ok)
+        return failure!CompressionStats(pe.kind, pe.message);
+    InputSource src = InputSource(
+        (size_t limit) => packer.readUpTo(limit),
+        (ubyte[] dst) => packer.readIntoBuf(dst)
+    );
+    return run((ref File o) => compressStream(src, o, settings, dirPath));
+}
+
+private Result!CompressionStats compressStream(InputSource src,
     ref File outFile, CompressionSettings settings, string inputPath) @safe
 {
     if (settings.container == ContainerKind.zph)
-        return compressZphV2(inFile, outFile, settings);
+        return compressZphV2(src, outFile, settings);
     // With several threads, emit independent concatenated frames or
     // members. FNAME only exists in the single-member gzip path.
     const wantThreads = effectiveThreads(settings.threads);
     if (wantThreads > 1
         && (!settings.storeName || settings.container != ContainerKind.gzip))
-        return compressMultiMember(inFile, outFile, settings, "");
+        return compressMultiMemberWithReader(src.readIntoFn, outFile, settings, "");
     if (settings.container == ContainerKind.zstd)
-        return compressZstd(inFile, outFile, settings);
-    return compressGzip(inFile, outFile, settings, inputPath);
+        return compressZstd(src, outFile, settings);
+    return compressGzip(src, outFile, settings, inputPath);
 }
 
-private Result!CompressionStats compressZstd(ref File inFile,
+private Result!CompressionStats compressZstd(InputSource src,
     ref File outFile, CompressionSettings settings) @safe
 {
     CompressionStats st;
@@ -266,7 +325,7 @@ private Result!CompressionStats compressZstd(ref File inFile,
     bool first = true;
     while (true)
     {
-        auto seg = readUpTo(inFile, segmentBytes);
+        auto seg = src.readUpToFn(segmentBytes);
         if (!seg.ok)
             return failure!CompressionStats(seg.error.kind, seg.error.message);
         const(ubyte)[] data = seg.value;
@@ -295,7 +354,7 @@ private Result!CompressionStats compressZstd(ref File inFile,
 /// Deterministic single-thread and multi-thread ZPH v2 compression.
 /// Single-frame inputs use all `wantThreads` intra-frame; multi-frame inputs
 /// emit independent frames with a trailing `SIDX` seek index.
-private Result!CompressionStats compressZphV2(ref File inFile,
+private Result!CompressionStats compressZphV2(InputSource src,
     ref File outFile, CompressionSettings settings) @safe
 {
     immutable size_t frameBytes = effectiveChunkSize(settings);
@@ -309,7 +368,7 @@ private Result!CompressionStats compressZphV2(ref File inFile,
         opts.forceFilter = ZphV2Filter.none;
     }
 
-    auto seg0 = readUpTo(inFile, frameBytes);
+    auto seg0 = src.readUpToFn(frameBytes);
     if (!seg0.ok)
         return failure!CompressionStats(seg0.error.kind, seg0.error.message);
 
@@ -328,7 +387,7 @@ private Result!CompressionStats compressZphV2(ref File inFile,
         return success(st);
     }
 
-    auto seg1 = readUpTo(inFile, frameBytes);
+    auto seg1 = src.readUpToFn(frameBytes);
     if (!seg1.ok)
         return failure!CompressionStats(seg1.error.kind, seg1.error.message);
 
@@ -347,12 +406,12 @@ private Result!CompressionStats compressZphV2(ref File inFile,
         return success(st);
     }
 
-    return encodeZphV2MultiFrameStream(inFile, outFile, seg0.value, seg1.value,
+    return encodeZphV2MultiFrameStream(src, outFile, seg0.value, seg1.value,
         frameBytes, opts, wantThreads);
 }
 
 private Result!CompressionStats encodeZphV2MultiFrameStream(
-    ref File inFile,
+    InputSource src,
     ref File outFile,
     ubyte[] seg0,
     ubyte[] seg1,
@@ -403,7 +462,7 @@ private Result!CompressionStats encodeZphV2MultiFrameStream(
             }
             else
             {
-                auto more = readUpTo(inFile, frameBytes);
+                auto more = src.readUpToFn(frameBytes);
                 if (!more.ok)
                     return failure!CompressionStats(more.error.kind, more.error.message);
                 next = more.value;
@@ -593,7 +652,7 @@ private Result!CompressionStats encodeZphV2MultiFrameStream(
                     }
                     else
                     {
-                        auto rd = readUpTo(inFile, frameBytes);
+                        auto rd = src.readUpToFn(frameBytes);
                         if (!rd.ok)
                         {
                             writeErr = rd.error;
@@ -666,7 +725,7 @@ private Result!CompressionStats encodeZphV2MultiFrameStream(
     return success(st);
 }
 
-private Result!CompressionStats compressGzip(ref File inFile,
+private Result!CompressionStats compressGzip(InputSource src,
     ref File outFile, CompressionSettings settings, string inputPath) @safe
 {
     import std.path : baseName;
@@ -675,14 +734,14 @@ private Result!CompressionStats compressGzip(ref File inFile,
     // name without its directory.
     const name = settings.storeName ? baseName(inputPath) : "";
     if (settings.mode == CompressMode.store)
-        return storeGzip(inFile, outFile, name);
+        return storeGzip(src, outFile, name);
 
     CompressionStats st;
     ubyte[] encBuf;
     bool first = true;
     while (true)
     {
-        auto seg = readUpTo(inFile, segmentBytes);
+        auto seg = src.readUpToFn(segmentBytes);
         if (!seg.ok)
             return failure!CompressionStats(seg.error.kind, seg.error.message);
         const(ubyte)[] data = seg.value;
@@ -719,7 +778,7 @@ private Result!CompressionStats compressGzip(ref File inFile,
 }
 
 /// Write one gzip member made of stored blocks.
-private Result!CompressionStats storeGzip(ref File inFile, ref File outFile,
+private Result!CompressionStats storeGzip(InputSource src, ref File outFile,
     string name) @safe
 {
     CompressionStats st;
@@ -732,13 +791,12 @@ private Result!CompressionStats storeGzip(ref File inFile, ref File outFile,
     auto encBuf = new ubyte[storeEncodeBound(ioBlockBytes) + 16];
     while (true)
     {
-        ubyte[] got;
-        try
-            got = readInto(inFile, inputBuf);
-        catch (Exception)
-            return failure!CompressionStats(ErrorKind.io, "read failed");
-        if (got.length == 0)
+        auto rd = src.readIntoFn(inputBuf);
+        if (!rd.ok)
+            return failure!CompressionStats(rd.error.kind, rd.error.message);
+        if (rd.value == 0)
             break;
+        const(ubyte)[] got = inputBuf[0 .. rd.value];
 
         crc.put(got);
         st.inputBytes += got.length;
@@ -796,6 +854,34 @@ private ErrorInfo putGzipTrailer(ref File f, uint crc, ulong size,
 // Decompression
 
 private alias ByteSink = bool delegate(scope const(ubyte)[]) @safe;
+
+/// Decompress `inputPath` (gzip members, ZSTD frames, or ZPH frames) and
+/// extract the contained USTAR tar stream into `destDir`.
+Result!CompressionStats decompressToDirectory(string inputPath,
+                                              string destDir,
+                                              uint threads = 0,
+                                              size_t maxMemory = 0) @safe
+{
+    auto src = readInput(inputPath);
+    if (!src.ok)
+        return failure!CompressionStats(src.error.kind, src.error.message);
+    TarExtractor ex;
+    const ee = TarExtractor.open(destDir, ex);
+    if (!ee.ok)
+        return failure!CompressionStats(ee.kind, ee.message);
+    auto dec = decodeTo(src.value, (scope const(ubyte)[] part) => ex.push(part),
+        threads, maxMemory);
+    if (!dec.ok)
+    {
+        if (!ex.error().ok)
+            return failure!CompressionStats(ex.error().kind, ex.error().message);
+        return dec;
+    }
+    const fin = ex.finish();
+    if (!fin.ok)
+        return failure!CompressionStats(fin.kind, fin.message);
+    return dec;
+}
 
 /// Decompress `inputPath` (gzip members, ZSTD frames, or ZPH frames) to
 /// `outputPath`, validating every checksum. The output appears only on success.
@@ -1172,4 +1258,38 @@ version (Posix) @safe unittest
     assert(testFile(out1, 4).ok);
     assert(decompressFile(out1, decPath, 4, 1uL << 20).ok);
     assert(cast(const(ubyte)[]) read(decPath) == payload);
+}
+
+@safe unittest
+{
+    import std.file : mkdirRecurse, write, read;
+    import std.path : buildPath;
+    import zipd.compressor.settings : CodecId;
+
+    const dir = scratchDir("dir-roundtrip");
+    scope (exit) removeTree(dir);
+
+    const srcDir = buildPath(dir, "project");
+    mkdirRecurse(buildPath(srcDir, "Assets"));
+    immutable ubyte[] binPayload = [10, 20, 30, 40, 50];
+    write(buildPath(srcDir, "README.txt"), "hello unity folder");
+    write(buildPath(srcDir, "Assets", "data.bin"), binPayload);
+
+    foreach (c; [ContainerKind.gzip, ContainerKind.zstd, ContainerKind.zph])
+    {
+        CompressionSettings s;
+        s.container = c;
+        s.codec = c == ContainerKind.zph ? CodecId.zph
+            : (c == ContainerKind.zstd ? CodecId.zstd : CodecId.deflate);
+        s.level = 3;
+        const arch = buildPath(dir, c == ContainerKind.zph ? "p.tar.zph"
+            : (c == ContainerKind.zstd ? "p.tar.zst" : "p.tar.gz"));
+        const dst = buildPath(dir, c == ContainerKind.zph ? "out-zph"
+            : (c == ContainerKind.zstd ? "out-zst" : "out-gz"));
+
+        assert(compressDirectory(srcDir, arch, s).ok);
+        assert(decompressToDirectory(arch, dst).ok);
+        assert(cast(const(char)[]) read(buildPath(dst, "project", "README.txt")) == "hello unity folder");
+        assert(cast(const(ubyte)[]) read(buildPath(dst, "project", "Assets", "data.bin")) == binPayload);
+    }
 }

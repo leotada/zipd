@@ -123,6 +123,24 @@ Result!CompressionStats compressMultiMember(ref File inFile,
                                             CompressionSettings settings,
                                             string firstMemberName) @safe
 {
+    return compressMultiMemberWithReader(
+        (ubyte[] dst) @safe {
+            try
+                return success(readInto(inFile, dst).length);
+            catch (Exception)
+                return failure!size_t(ErrorKind.io, "read failed");
+        },
+        outFile, settings, firstMemberName);
+}
+
+/// Compress from `readChunk` (filling `dst` and returning bytes read, 0 on EOF)
+/// to `outFile` using `effectiveThreads(settings.threads)` workers.
+Result!CompressionStats compressMultiMemberWithReader(
+    scope Result!size_t delegate(ubyte[] dst) @safe readChunk,
+    ref File outFile,
+    CompressionSettings settings,
+    string firstMemberName) @safe
+{
     const workerCount = effectiveThreads(settings.threads);
     const chunkSize = effectiveChunkSize(settings);
     // Bound in-flight work so memory stays ~ 2 * workers chunks.
@@ -207,15 +225,14 @@ Result!CompressionStats compressMultiMember(ref File inFile,
                 // it while state == empty).
                 if (pool.slots[e].input.length < chunkSize)
                     pool.slots[e].input = new ubyte[chunkSize];
-                ubyte[] got;
-                try
-                    got = readInto(inFile, pool.slots[e].input[0 .. chunkSize]);
-                catch (Exception)
+                auto rd = readChunk(pool.slots[e].input[0 .. chunkSize]);
+                if (!rd.ok)
                 {
-                    writeErr = ErrorInfo(ErrorKind.io, "read failed");
+                    writeErr = rd.error;
                     goto teardown;
                 }
-                if (got.length == 0)
+                const gotLen = rd.value;
+                if (gotLen == 0)
                 {
                     inputEOF = true;
                     // Special case: empty input → still emit one empty
@@ -235,7 +252,7 @@ Result!CompressionStats compressMultiMember(ref File inFile,
                     }
                     continue;
                 }
-                pool.slots[e].inputLen = got.length;
+                pool.slots[e].inputLen = gotLen;
                 pool.slots[e].index = reservedIdx++;
                 pool.slots[e].errKind = ErrorKind.none;
 

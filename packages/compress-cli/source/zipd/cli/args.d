@@ -29,15 +29,14 @@ struct Options
     bool                verbose;
     bool                debugMode;
     bool                storeName;
+    bool                extract;
     bool                explicitMode;
     bool                explicitCodec;
     CompressionSettings settings;
 }
 
-/// Level used for ZSTD and ZPH without `--level` (balanced speed/ratio).
-/// gzip keeps the library default (6), as gzip does.
-private enum uint zstdDefaultLevel = 3;
-private enum uint zphDefaultLevel = 3;
+/// Default compression level for the CLI when `--level` is not given.
+private enum uint defaultCliLevel = 1;
 
 Result!Options parseArgs(scope string[] argv) @safe
 {
@@ -88,6 +87,10 @@ Result!Options parseArgs(scope string[] argv) @safe
                 break;
             case "--name":
                 o.storeName = true;
+                break;
+            case "-x":
+            case "--extract":
+                o.extract = true;
                 break;
             case "--store":
                 o.settings.mode = CompressMode.store;
@@ -182,6 +185,8 @@ Result!Options parseArgs(scope string[] argv) @safe
         return failure!Options(ErrorKind.invalidArgs, "missing <input>");
     if (o.command == Command.compress || o.command == Command.decompress)
     {
+        if (o.command == Command.decompress && o.extract && !o.useStdout && o.output.length == 0)
+            o.output = ".";
         if (!o.useStdout && o.output.length == 0)
             return failure!Options(ErrorKind.invalidArgs,
                 "missing -o <output> (or pass --stdout)");
@@ -206,12 +211,7 @@ Result!Options parseArgs(scope string[] argv) @safe
     }
 
     if (!explicitLevel)
-    {
-        if (o.settings.codec == CodecId.zstd)
-            o.settings.level = zstdDefaultLevel;
-        else if (o.settings.codec == CodecId.zph)
-            o.settings.level = zphDefaultLevel;
-    }
+        o.settings.level = defaultCliLevel;
 
     o.settings.storeName = o.storeName;
     return success(o);
@@ -299,7 +299,7 @@ Usage:
   zipd info       <input>
 
 Options:
-  --level N         Compression level 1..9 (default 6 gzip, 3 zstd and zph;
+  --level N         Compression level 1..9 (default 1;
                     ignored with --store)
   --threads N       Worker count for compress/decompress/test 0..128,
                     0 = auto (default)
@@ -313,6 +313,7 @@ Options:
   --stdout          Write to stdout (mutually exclusive with -o)
   --force           Overwrite output
   --name            Store original filename in gzip FNAME field
+  -x, --extract     Extract tar archive into -o <dir> (default '.')
   --quiet           Only print errors
   --verbose         Print settings and timing
   --debug           Print Garbage Collector usage statistics at the end
@@ -352,24 +353,24 @@ Options:
     assert(!parseArgs(["zipd", "compress", "in", "-o", "o", "--codec", "x"]).ok);
     r = parseArgs(["zipd", "compress", "in", "-o", "out.zph"]);
     assert(r.ok && r.value.settings.container == ContainerKind.zph);
-    assert(r.value.settings.level == 3);
+    assert(r.value.settings.level == 1);
     r = parseArgs(["zipd", "compress", "in", "-o", "out", "--codec", "zph"]);
     assert(r.ok && r.value.settings.codec == CodecId.zph);
 }
 
 @safe unittest
 {
-    // The default level depends on the codec; --level wins.
+    // Default level is 1; --level wins.
     auto level(string[] extra...) @safe
     {
         return parseArgs(["zipd", "compress", "in"] ~ extra).value.settings.level;
     }
-    assert(level("-o", "out.gz") == 6);
-    assert(level("-o", "out.zst") == 3);
-    assert(level("-o", "out.zph") == 3);
-    assert(level("--stdout", "--codec", "zstd") == 3);
-    assert(level("--stdout", "--codec", "zph") == 3);
-    assert(level("-o", "out.zst", "--codec", "gzip") == 6);
+    assert(level("-o", "out.gz") == 1);
+    assert(level("-o", "out.zst") == 1);
+    assert(level("-o", "out.zph") == 1);
+    assert(level("--stdout", "--codec", "zstd") == 1);
+    assert(level("--stdout", "--codec", "zph") == 1);
+    assert(level("-o", "out.zst", "--codec", "gzip") == 1);
     assert(level("-o", "out.zst", "--level", "6") == 6);
     assert(level("-o", "out.zph", "--level", "6") == 6);
     assert(level("--level", "9", "-o", "out.zst") == 9);
@@ -400,4 +401,7 @@ Options:
     assert(r.value.command == Command.test);
     assert(r.value.settings.threads == 4);
     assert(r.value.settings.maxMemory == 256 * 1024 * 1024);
+
+    r = parseArgs(["zipd", "decompress", "in.tar.zph", "-x"]);
+    assert(r.ok && r.value.extract && r.value.output == ".");
 }

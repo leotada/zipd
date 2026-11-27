@@ -7,7 +7,7 @@ import std.format : format;
 
 import zipd.compressor;
 import zipd.compressor.unsafe : writeStdoutLine, writeStderrErrorLine,
-    readWholeFile;
+    readWholeFile, isDirectory;
 import zipd.compressor.scheduler : effectiveThreads;
 import zipd.cli.args : Options, Command, helpText;
 import zipd.cli.exitcode;
@@ -63,8 +63,12 @@ int runCompress(Options o) @safe
             effectiveChunkSize(o.settings));
 
     const start = MonoTime.currTime;
-    auto r = o.useStdout ? compressToStdout(o.input, o.settings)
-        : compressFile(o.input, o.output, o.settings);
+    const isDirInput = isDirectory(o.input);
+    auto r = isDirInput
+        ? (o.useStdout ? compressDirectoryToStdout(o.input, o.settings)
+                       : compressDirectory(o.input, o.output, o.settings))
+        : (o.useStdout ? compressToStdout(o.input, o.settings)
+                       : compressFile(o.input, o.output, o.settings));
     if (!r.ok)
         return fail(r.error);
     if (talk)
@@ -79,12 +83,18 @@ int runDecompress(Options o) @safe
 {
     import core.time : MonoTime;
 
-    if (!outputAllowed(o))
+    const bool extractDir = !o.useStdout && (o.extract
+        || isDirectory(o.output)
+        || (o.output.length > 0 && (o.output[$ - 1] == '/' || o.output[$ - 1] == '\\')));
+
+    if (!extractDir && !outputAllowed(o))
         return exitIo;
     const start = MonoTime.currTime;
-    auto r = o.useStdout
-        ? decompressToStdout(o.input, o.settings.threads, o.settings.maxMemory)
-        : decompressFile(o.input, o.output, o.settings.threads, o.settings.maxMemory);
+    auto r = extractDir
+        ? decompressToDirectory(o.input, o.output, o.settings.threads, o.settings.maxMemory)
+        : (o.useStdout
+            ? decompressToStdout(o.input, o.settings.threads, o.settings.maxMemory)
+            : decompressFile(o.input, o.output, o.settings.threads, o.settings.maxMemory));
     if (!r.ok)
         return fail(r.error);
     if (!o.quiet && !o.useStdout)

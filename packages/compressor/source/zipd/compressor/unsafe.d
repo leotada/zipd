@@ -341,3 +341,146 @@ void joinThread(Thread t) @trusted
 {
     t.join();
 }
+
+// ------------------------------------------------------------------ //
+// Filesystem / directory traversal shim. Used by `zipd.compressor.tar`.
+
+/// Metadata for one filesystem entry returned by `listDirEntries`.
+struct DirEntryInfo
+{
+    string path;
+    bool   isDir;
+    bool   isFile;
+    bool   isSymlink;
+    ulong  size;
+    uint   mode;
+    long   mtime;
+}
+
+/// True if `path` exists and is a directory (follows symlinks only if
+/// `std.file.isDir` does, so callers should check `isSymlinkPath` first
+/// when walking trees).
+///
+/// Safety: `std.file.exists` and `std.file.isDir` only read `path`.
+bool isDirectory(string path) @trusted nothrow
+{
+    import std.file : exists, isDir;
+    try
+        return exists(path) && isDir(path);
+    catch (Exception)
+        return false;
+}
+
+/// True if `path` is a symbolic link.
+///
+/// Safety: `std.file.isSymlink` performs an lstat syscall on `path`.
+bool isSymlinkPath(string path) @trusted nothrow
+{
+    import std.file : isSymlink;
+    try
+        return isSymlink(path);
+    catch (Exception)
+        return false;
+}
+
+/// Create `path` and any missing parent directories.
+///
+/// Safety: `std.file.mkdirRecurse` only reads `path` and creates directories.
+void makeDirRecurse(string path) @trusted
+{
+    import std.file : mkdirRecurse;
+    mkdirRecurse(path);
+}
+
+/// Collect all entries under `root` in breadth-first order without
+/// following symbolic links.
+///
+/// Safety: `std.file.dirEntries` yields `DirEntry` values whose strings
+/// are GC-allocated; we copy only plain value fields into `DirEntryInfo`.
+DirEntryInfo[] listDirEntries(string root) @trusted
+{
+    import std.file : dirEntries, SpanMode;
+    DirEntryInfo[] outEntries;
+    foreach (e; dirEntries(root, SpanMode.breadth, false))
+    {
+        DirEntryInfo info;
+        info.path = e.name;
+        info.isSymlink = e.isSymlink;
+        info.isDir = !info.isSymlink && e.isDir;
+        info.isFile = !info.isSymlink && e.isFile;
+        info.size = info.isFile ? e.size : 0;
+        version (Posix)
+            info.mode = e.attributes & 0x0FFF;
+        else
+            info.mode = info.isDir ? 0x1ED : 0x1A4; // 0755 : 0644
+        try
+            info.mtime = e.timeLastModified.toUnixTime();
+        catch (Exception)
+            info.mtime = 0;
+        outEntries ~= info;
+    }
+    return outEntries;
+}
+
+/// Query mode and mtime for `root` itself.
+///
+/// Safety: `std.file.getAttributes` and `timeLastModified` only read `path`.
+void rootDirMeta(string path, out uint mode, out long mtime) @trusted nothrow
+{
+    import std.file : getAttributes, timeLastModified;
+    mode = 0x1ED; // 0755
+    mtime = 0;
+    try
+    {
+        version (Posix)
+            mode = getAttributes(path) & 0x0FFF;
+        mtime = timeLastModified(path).toUnixTime();
+    }
+    catch (Exception)
+    {
+    }
+}
+
+/// Read the target of symbolic link `path`.
+///
+/// Safety: `std.file.readLink` returns a fresh GC-allocated string.
+string readSymlinkTarget(string path) @trusted
+{
+    version (Posix)
+    {
+        import std.file : readLink;
+        return readLink(path);
+    }
+    else
+        throw new Exception("symlinks not supported on this platform");
+}
+
+/// Create a symbolic link at `linkPath` pointing to `target`.
+///
+/// Safety: `std.file.symlink` performs a symlink(2) syscall on two strings.
+void createSymlink(string target, string linkPath) @trusted
+{
+    version (Posix)
+    {
+        import std.file : symlink;
+        symlink(target, linkPath);
+    }
+    else
+        throw new Exception("symlinks not supported on this platform");
+}
+
+/// Best-effort set POSIX permission bits on `path`.
+///
+/// Safety: `std.file.setAttributes` performs a chmod(2) syscall.
+void setFileModeNoThrow(string path, uint mode) @trusted nothrow
+{
+    version (Posix)
+    {
+        import std.file : setAttributes;
+        try
+            setAttributes(path, mode & 0x0FFF);
+        catch (Exception)
+        {
+        }
+    }
+}

@@ -8,4 +8,5 @@ module zipd.compressor;
 public import zipd.compressor.errors;
 public import zipd.compressor.settings;
 public import zipd.compressor.streaming : compressFile, decompressFile,
-    compressToStdout, decompressToStdout, testFile, decodeTo, outputOccupied;
+    compressToStdout, decompressToStdout, testFile, decodeTo, outputOccupied,
+    compressDirectory, compressDirectoryToStdout, decompressToDirectory;
