@@ -267,6 +267,7 @@ package struct V2LevelCfg
     uint rmfSteps;
     uint chain4Steps;
     V2MatchFinder finder;
+    uint sufLen; // matches this long end the search; 0 = niceLen
 }
 
 package V2LevelCfg v2LevelConfig(uint level, size_t inputLen, uint optWindowLog)
@@ -278,15 +279,15 @@ package V2LevelCfg v2LevelConfig(uint level, size_t inputLen, uint optWindowLog)
         level = 9;
 
     static immutable V2LevelCfg[9] presets = [
-        V2LevelCfg(22, 15,  0,   2, 0, false, V2ParserKind.fast_,     64, 0, 1, false,  4u << 20,  0,  0,  0, V2MatchFinder.hash), // 1
-        V2LevelCfg(21, 18, 17,  10, 1, false, V2ParserKind.lazy_,     64, 0, 1, false,  2u << 20,  0,  0,  0, V2MatchFinder.hash), // 2
-        V2LevelCfg(22, 19, 18,  16, 2, true,  V2ParserKind.lazy_,     64, 0, 1, false,  2u << 20,  0,  0,  0, V2MatchFinder.hash), // 3
-        V2LevelCfg(23, 19,  0,  6, 0, true,  V2ParserKind.optimal1,  64, 1, 1, true,   4u << 20, 12,  6,  4, V2MatchFinder.binTree), // 4
-        V2LevelCfg(24, 20,  0,  32, 0, true,  V2ParserKind.optimal2,  96, 2, 1, true,   2u << 20, 16,  8,  6, V2MatchFinder.rmf), // 5
-        V2LevelCfg(25, 20,  0,  48, 0, true,  V2ParserKind.optimal2, 128, 2, 1, true,   2u << 20, 20,  8,  6, V2MatchFinder.rmf), // 6
-        V2LevelCfg(26, 21,  0,  64, 0, true,  V2ParserKind.optimal2, 192, 2, 1, true,   4u << 20, 24, 16, 12, V2MatchFinder.rmf), // 7
-        V2LevelCfg(26, 21,  0,  96, 0, true,  V2ParserKind.optimal2, 192, 2, 1, true,   4u << 20, 28, 20, 16, V2MatchFinder.rmf), // 8
-        V2LevelCfg(28, 22,  0, 128, 0, true,  V2ParserKind.optimal2, 256, 2, 2, true,   4u << 20, 32, 24, 20, V2MatchFinder.rmf), // 9
+        V2LevelCfg(22, 15,  0,   2, 0, false, V2ParserKind.fast_,     64, 0, 1, false,  4u << 20,  0,  0,  0, V2MatchFinder.hash, 0), // 1
+        V2LevelCfg(21, 18, 17,  10, 1, false, V2ParserKind.lazy_,     64, 0, 1, false,  2u << 20,  0,  0,  0, V2MatchFinder.hash, 0), // 2
+        V2LevelCfg(22, 19, 18,  16, 2, true,  V2ParserKind.lazy_,     64, 0, 1, false,  2u << 20,  0,  0,  0, V2MatchFinder.hash, 0), // 3
+        V2LevelCfg(23, 19,  0,  6, 0, true,  V2ParserKind.optimal1,  64, 1, 1, true,   4u << 20, 12,  6,  4, V2MatchFinder.binTree, 0), // 4
+        V2LevelCfg(24, 20, 0, 32, 0, true, V2ParserKind.optimal2, 96, 2, 1, true, 2u << 20, 16,  4,  3, V2MatchFinder.rmf, 48), // 5
+        V2LevelCfg(25, 20, 0, 48, 0, true, V2ParserKind.optimal2, 128, 2, 1, true, 2u << 20, 20,  4,  3, V2MatchFinder.rmf, 64), // 6
+        V2LevelCfg(26, 21, 0, 64, 0, true, V2ParserKind.optimal2, 192, 2, 1, true, 4u << 20, 24, 16, 12, V2MatchFinder.rmf, 64), // 7
+        V2LevelCfg(26, 21, 0, 96, 0, true, V2ParserKind.optimal2, 192, 2, 1, true, 4u << 20, 28, 20, 16, V2MatchFinder.rmf, 64), // 8
+        V2LevelCfg(28, 22, 0, 128, 0, true, V2ParserKind.optimal2, 256, 2, 2, true, 4u << 20, 32, 24, 20, V2MatchFinder.rmf, 64), // 9
     ];
 
     V2LevelCfg cfg = presets[level - 1];
@@ -3101,7 +3102,7 @@ package Result!size_t encodeV2SyncGroupBlocks(
         }
         else
         {
-            immutable uint optSufLen = opts.level == 6 ? 48u : cfg.niceLen;
+            immutable uint optSufLen = cfg.sufLen ? cfg.sufLen : cfg.niceLen;
             if (cfg.finder == V2MatchFinder.binTree)
                 collectV2BlockMatches(tree, lzAll, bs, be, cfg.niceLen,
                     st.head, st.head2, st.head3, st.btSon, st.mStart, st.mList);
