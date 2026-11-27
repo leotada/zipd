@@ -272,15 +272,16 @@ zipd info       <input>
 
 | Option              | Meaning                                                            |
 | ------------------- | ------------------------------------------------------------------ |
-| `--level N`         | Level `1..9` (default `6` gzip, `3` zstd and zph). Ignored with `--store`. |
+| `--level N`         | Level `1..9` (default `1` in CLI). Ignored with `--store`.       |
 | `--codec NAME`      | `deflate`/`gzip` (default), `zstd` or `zph`; `.zst`/`.zph` outputs imply theirs. |
 | `--threads N`       | Worker count `0..128`; `0` = auto (default).                       |
-| `--chunk-size SIZE` | Independent frame/member size, e.g. `256k`, `16m`; auto (`1 MiB` gzip/zstd, `16–64 MiB` ZPH), at most 1 GiB. |
+| `--chunk-size SIZE` | Independent frame/member size, e.g. `256k`, `4m`, `16m`; auto (`1 MiB` gzip/zstd, `4–64 MiB` ZPH), at most 1 GiB. |
 | `--max-memory SIZE` | Multi-threaded decompression memory budget (default `2 GiB`, e.g. `512m`, `4G`). |
 | `--store`           | Store without compressing.                                         |
 | `--stdout`          | Write to stdout (mutually exclusive with `-o`).                    |
 | `--force`           | Overwrite output if it already exists.                             |
 | `--name`            | Store original file name in the gzip `FNAME` field.                |
+| `-x, --extract`     | Extract a `.tar` stream into `-o <dir>` (default `.`).             |
 | `--quiet`           | Only print errors.                                                 |
 | `--verbose`         | Print settings and timing.                                         |
 
@@ -295,10 +296,22 @@ With one thread, input above 256 MiB becomes several frames or members.
 
 ### Examples
 
-Compress a file with default settings (gzip, level 6):
+Compress a file with default settings (gzip, level 1):
 
 ```sh
 zipd compress notes.txt -o notes.txt.gz
+```
+
+Compress a directory directly (pure-D `@safe` USTAR `tar` streaming, no temp file):
+
+```sh
+zipd compress Unity -o Unity.tar.zph
+```
+
+Extract a compressed `.tar` archive directly into a directory:
+
+```sh
+zipd decompress Unity.tar.zph -x -o ./extracted
 ```
 
 Decompress with `gunzip` to verify interop:
@@ -343,6 +356,14 @@ Stream to stdout:
 ```sh
 zipd compress notes.txt --stdout > notes.txt.gz
 ```
+
+### Choosing between ZSTD and ZPH
+
+Measured on the 100 MiB mixed corpus (`104,857,600 B`, 16 threads, `ldc2 -O -release -mcpu=native`; historical tables in [`tools/zph-v2-bench100.md`](tools/zph-v2-bench100.md)):
+
+- **Fast compression (`-L1`, CLI default):** `ZPH v2 -L1` reaches **`24.09%`** (`25,261,203 B`) at **`~633–775 MiB/s`** (16T) and **`~650–720 MiB/s`** decompression (`~1.67 GiB/s` `test`), beating `zstd -3` (`24.43%`, `25,613,811 B`) in ratio while staying ~50x faster than `xz -6` (`14.3 MiB/s`). Native `zstd -3` remains faster on raw throughput (`~1,250 MiB/s` 16T).
+- **Balanced high-speed (`-L2`):** `ZPH v2 -L2` reaches **`23.17%`** (`24,291,014 B`) at **`~345 MiB/s`** (16T), beating `zstd -9` in both ratio (`23.19%`) and 16T compression speed (`~286 MiB/s`).
+- **Maximum compression ratio (`-L6`):** `ZPH v2 -L6` achieves **`21.44%`**, beating both `zstd -19` (`22.19%`, `4.20 MiB/s`) and `xz -9` (`21.52%`, `4.38 MiB/s`) while compressing more than 2x faster (`9.89 MiB/s`, decompressing at `571.1 MiB/s`). Use `zipd compress <dir> -o <out>.tar.zph --level 6` when smallest output size matters.
 
 ## Output guarantees
 

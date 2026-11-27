@@ -27,21 +27,40 @@ private void applyBcjX86(
     ulong baseIp) pure nothrow @nogc
 {
     immutable size_t n = src.length;
+    immutable bool inPlace = (src is dst[0 .. n]);
     uint cooldown = 0;
     size_t i = 0;
     while (i + 5 <= n)
     {
         if (cooldown == 0)
         {
+            while (i + 32 <= n)
+            {
+                immutable ubyte[32] blk = src[i .. i + 32];
+                ubyte hit = 0;
+                static foreach (k; 0 .. 32)
+                    hit |= cast(ubyte)((blk[k] & 0xFEu) == 0xE8u);
+                if (hit != 0)
+                    break;
+                if (!inPlace)
+                    dst[i .. i + 32] = blk[];
+                i += 32;
+            }
             while (i + 8 <= n)
             {
-                immutable ulong w = cast(ulong) load32LE(src, i)
-                    | (cast(ulong) load32LE(src, i + 4) << 32);
-                if (hasZeroByte64(w ^ 0xE8E8_E8E8_E8E8_E8E8uL)
-                    || hasZeroByte64(w ^ 0xE9E9_E9E9_E9E9_E9E9uL))
+                immutable ubyte[8] blk8 = src[i .. i + 8];
+                immutable ulong w = cast(ulong) blk8[0]
+                    | (cast(ulong) blk8[1] << 8)
+                    | (cast(ulong) blk8[2] << 16)
+                    | (cast(ulong) blk8[3] << 24)
+                    | (cast(ulong) blk8[4] << 32)
+                    | (cast(ulong) blk8[5] << 40)
+                    | (cast(ulong) blk8[6] << 48)
+                    | (cast(ulong) blk8[7] << 56);
+                if (hasZeroByte64((w & 0xFEFE_FEFE_FEFE_FEFEuL) ^ 0xE8E8_E8E8_E8E8_E8E8uL))
                     break;
-                store32LE(dst, i, cast(uint) w);
-                store32LE(dst, i + 4, cast(uint)(w >> 32));
+                if (!inPlace)
+                    dst[i .. i + 8] = blk8[];
                 i += 8;
             }
             if (i + 5 > n)

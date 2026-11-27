@@ -200,8 +200,9 @@ private void ensureSlice(T)(ref T[] arr, size_t need) pure nothrow
 private uint load32(scope const(ubyte)[] d, size_t p) pure nothrow @nogc
 {
     pragma(inline, true);
-    return d[p] | (cast(uint) d[p + 1] << 8)
-        | (cast(uint) d[p + 2] << 16) | (cast(uint) d[p + 3] << 24);
+    immutable ubyte[4] b = d[p .. p + 4];
+    return b[0] | (cast(uint) b[1] << 8)
+        | (cast(uint) b[2] << 16) | (cast(uint) b[3] << 24);
 }
 
 private uint hash4Bits(scope const(ubyte)[] d, size_t p, uint bits) pure nothrow @nogc
@@ -226,6 +227,13 @@ package enum V2ParserKind : ubyte
     lazy_ = 0,
     optimal1 = 1,
     optimal2 = 2,
+    fast_ = 3,
+}
+
+package bool isNonOptimalParser(V2ParserKind p) pure nothrow @nogc
+{
+    pragma(inline, true);
+    return p == V2ParserKind.lazy_ || p == V2ParserKind.fast_;
 }
 
 /// Level-derived window/hash/search parameters for ZPH v2 (`ZPH_V2_SPEC.md` §10.4).
@@ -257,7 +265,7 @@ package V2LevelCfg v2LevelConfig(uint level, size_t inputLen, uint optWindowLog)
         level = 9;
 
     static immutable V2LevelCfg[9] presets = [
-        V2LevelCfg(20, 17, 16,   6, 0, false, V2ParserKind.lazy_,     64, 0, 1, false,  2u << 20,  0,  0,  0), // 1
+        V2LevelCfg(22, 15,  0,   2, 0, false, V2ParserKind.fast_,     64, 0, 1, false,  4u << 20,  0,  0,  0), // 1
         V2LevelCfg(21, 18, 17,  10, 1, false, V2ParserKind.lazy_,     64, 0, 1, false,  2u << 20,  0,  0,  0), // 2
         V2LevelCfg(22, 19, 18,  16, 2, true,  V2ParserKind.lazy_,     64, 0, 1, false,  2u << 20,  0,  0,  0), // 3
         V2LevelCfg(23, 19,  0,  20, 0, true,  V2ParserKind.optimal1,  64, 1, 1, true,   2u << 20, 12,  6,  4), // 4
@@ -347,6 +355,7 @@ private struct BestMatchAt
     int gain;
 }
 
+pragma(inline, true)
 private BestMatchAt probeBestMatch(
     scope const(ubyte)[] data,
     size_t pos,
@@ -367,10 +376,9 @@ private BestMatchAt probeBestMatch(
     if (limit == 0)
         return best;
 
-    void consider(uint off, uint len)
+    void consider(uint off, uint len, uint ob)
     {
         pragma(inline, true);
-        immutable uint ob = estimateOffBitsCost(reps, hasPendingLit ? 1 : 0, off);
         immutable uint mlC = v2MlCodeOf(len - 1);
         immutable int score = cast(int)(len * 8) - cast(int)(ob + v2MlBitsTable[mlC] + 6);
         if (score > 0 && score > best.gain)
@@ -397,7 +405,7 @@ private BestMatchAt probeBestMatch(
             continue;
         immutable uint len = zphCommonLen(data, src, pos, limit);
         if (len >= minL)
-            consider(d, len);
+            consider(d, len, cast(uint)(3 + k / 2));
     }
 
     // Optional near 2-byte/3-byte match probe via head2[65536] (level 3).
@@ -408,7 +416,8 @@ private BestMatchAt probeBestMatch(
             && data[c2] == data[pos] && data[c2 + 1] == data[pos + 1])
         {
             immutable uint l2 = 2 + zphCommonLen(data, c2 + 2, pos + 2, limit - 2);
-            consider(cast(uint)(pos - c2), l2);
+            immutable uint off2 = cast(uint)(pos - c2);
+            consider(off2, l2, estimateOffBitsCost(reps, hasPendingLit ? 1 : 0, off2));
         }
     }
 
@@ -427,7 +436,8 @@ private BestMatchAt probeBestMatch(
                 && load32(data, cand) == val4)
             {
                 immutable uint len = 4 + zphCommonLen(data, cand + 4, pos + 4, limit - 4);
-                consider(cast(uint)(pos - cand), len);
+                immutable uint off4 = cast(uint)(pos - cand);
+                consider(off4, len, estimateOffBitsCost(reps, hasPendingLit ? 1 : 0, off4));
                 if (len >= limit)
                     break;
             }
@@ -438,6 +448,7 @@ private BestMatchAt probeBestMatch(
     return best;
 }
 
+pragma(inline, true)
 private void insertHashUpTo(
     scope const(ubyte)[] data,
     ref size_t nextPos,
@@ -561,6 +572,142 @@ private size_t parseV2LazyBlock(
     }
 
     insertHashUpTo(data, hashNext, be, head, chain, head2, cfg.hashLog, chainMask);
+    return nSeq;
+}
+
+/// Fast 2-slot hash greedy parser for Level 1 (no chain table, step acceleration,
+/// fast rep-match check, and backward match extension).
+private size_t parseV2FastBlock(
+    ref ZphV2EncState st,
+    scope const(ubyte)[] data,
+    size_t bs,
+    size_t be,
+    V2LevelCfg cfg,
+    size_t window,
+    scope uint[7] initReps,
+    ref uint[7] outReps) pure nothrow
+{
+    outReps = initReps;
+    immutable size_t blkLen = be - bs;
+    immutable size_t maxSeqs = blkLen / 4 + 4;
+    ensureSlice(st.seqs, maxSeqs);
+    ensureSlice(st.llCodes, maxSeqs);
+    ensureSlice(st.mlCodes, maxSeqs);
+    ensureSlice(st.ofCodes, maxSeqs);
+    ensureSlice(st.ofExtra, maxSeqs);
+
+    immutable uint hashLog = cfg.hashLog;
+    immutable uint hashShift = 32 - hashLog;
+    scope uint[] head = st.head[0 .. size_t(2) << hashLog];
+
+    size_t nSeq = 0;
+    size_t pos = bs;
+    size_t anchor = bs;
+    uint searchMisses = 0;
+
+    while (pos + 4 <= be)
+    {
+        immutable uint val4 = load32(data, pos);
+        immutable size_t b = cast(size_t)((val4 * 2654435761u) >> hashShift) << 1;
+
+        // Fast repeat-offset probe (rep0 when literals precede, else rep1).
+        immutable uint rep = (pos > anchor) ? outReps[0] : outReps[1];
+        if (rep > 0 && rep <= pos && rep <= window && load32(data, pos - rep) == val4)
+        {
+            immutable uint mLen = 4 + zphCommonLen(data, pos - rep + 4, pos + 4, be - pos - 4);
+            immutable uint litLen = cast(uint)(pos - anchor);
+            if (litLen == 0)
+            {
+                immutable uint tmp = outReps[1];
+                outReps[1] = outReps[0];
+                outReps[0] = tmp;
+            }
+
+            st.llCodes[nSeq] = cast(ubyte) v2LenCode(litLen);
+            st.mlCodes[nSeq] = cast(ubyte) v2MlCodeOf(mLen - 1);
+            st.ofCodes[nSeq] = 0;
+            st.ofExtra[nSeq] = 0;
+            st.seqs[nSeq++] = EncSeq(litLen, mLen, rep);
+            head[b + 1] = head[b];
+            head[b] = cast(uint) pos;
+            immutable size_t mEnd = pos + mLen;
+            if (mEnd >= 2 && mEnd + 2 <= data.length)
+            {
+                immutable size_t bh = cast(size_t) hash4Bits(data, mEnd - 2, hashLog) << 1;
+                head[bh + 1] = head[bh];
+                head[bh] = cast(uint)(mEnd - 2);
+            }
+            pos = mEnd;
+            anchor = pos;
+            searchMisses = 0;
+            continue;
+        }
+
+        immutable uint c0 = head[b];
+        immutable uint c1 = head[b + 1];
+        head[b + 1] = c0;
+        head[b] = cast(uint) pos;
+
+        uint bestLen = 0;
+        uint bestCand = 0;
+        if (c0 != zphNoPos && c0 < pos && pos - c0 <= window && load32(data, c0) == val4)
+        {
+            bestLen = 4 + zphCommonLen(data, c0 + 4, pos + 4, be - pos - 4);
+            bestCand = c0;
+        }
+        if (bestLen < 32 && c1 != zphNoPos && c1 < pos && pos - c1 <= window
+            && (bestLen == 0 || (pos + bestLen < be && data[c1 + bestLen] == data[pos + bestLen]))
+            && load32(data, c1) == val4)
+        {
+            immutable uint l1 = 4 + zphCommonLen(data, c1 + 4, pos + 4, be - pos - 4);
+            if (bestLen == 0 || l1 > bestLen + 1)
+            {
+                bestLen = l1;
+                bestCand = c1;
+            }
+        }
+
+        if (bestLen > 0)
+        {
+            size_t mStart = pos;
+            size_t cStart = bestCand;
+            uint mLen = bestLen;
+            while (mStart > anchor && cStart > 0 && data[cStart - 1] == data[mStart - 1])
+            {
+                --mStart;
+                --cStart;
+                ++mLen;
+            }
+
+            immutable uint litLen = cast(uint)(mStart - anchor);
+            immutable uint off = cast(uint)(mStart - cStart);
+            uint ofx = 0;
+            immutable uint ofC = findV2OffCode(outReps, litLen, off, ofx);
+            v2UpdateReps(outReps, litLen, ofC, ofx);
+
+            st.llCodes[nSeq] = cast(ubyte) v2LenCode(litLen);
+            st.mlCodes[nSeq] = cast(ubyte) v2MlCodeOf(mLen - 1);
+            st.ofCodes[nSeq] = cast(ubyte) ofC;
+            st.ofExtra[nSeq] = ofx;
+            st.seqs[nSeq++] = EncSeq(litLen, mLen, off);
+            immutable size_t mEnd = mStart + mLen;
+            if (mEnd >= 2 && mEnd + 2 <= data.length)
+            {
+                immutable size_t bh = cast(size_t) hash4Bits(data, mEnd - 2, hashLog) << 1;
+                head[bh + 1] = head[bh];
+                head[bh] = cast(uint)(mEnd - 2);
+            }
+            pos = mEnd;
+            anchor = pos;
+            searchMisses = 0;
+            continue;
+        }
+
+        ++searchMisses;
+        immutable size_t step = 1 + (searchMisses >> 7);
+        pos += step < 16 ? step : 16;
+    }
+
     return nSeq;
 }
 
@@ -934,6 +1081,10 @@ private void planContLiterals(
             return c == cast(ZphV2LitContext) opts.forceLitContext;
         if (c == ZphV2LitContext.inlineO1 || c == ZphV2LitContext.inlineRef)
             return allowInline;
+        if (c == ZphV2LitContext.pos4 && opts.level < 3)
+            return false;
+        if (c == ZphV2LitContext.batchO1 && opts.level < 4)
+            return false;
         return true;
     }
 
@@ -1450,6 +1601,13 @@ private void planV2LiteralsSection(
         immutable auto tr = cast(ZphV2LitTransform) trIdx;
         if (opts.forceLitTransform >= 0 && tr != opts.forceLitTransform)
             continue;
+        if (opts.forceLitTransform < 0)
+        {
+            if (tr == ZphV2LitTransform.subAll && opts.level < 2)
+                continue;
+            if (tr == ZphV2LitTransform.subFirst && opts.level < 3)
+                continue;
+        }
         if (tr == ZphV2LitTransform.subFirst)
         {
             if (opts.forceLitContext >= ZphV2LitContext.inlineO1)
@@ -1720,6 +1878,178 @@ private bool encodeV2LiteralsSection(
     return writeContLiteralStream(st, lsp.chosenCont, st.contArr[0 .. lsp.ncOut],
         st.contRef[0 .. lsp.ncOut], st.contPrevLz[0 .. lsp.ncOut],
         st.contPos4[0 .. lsp.ncOut], dst, pos);
+}
+
+/// Fast literal collector for Level 1 (`transform == none`, `context == order0`):
+/// copies literal slices directly into `st.contArr` without per-byte `LitMeta`.
+private size_t collectV2LiteralsRaw(
+    ref ZphV2EncState st,
+    scope const(ubyte)[] data,
+    size_t bs,
+    size_t be,
+    scope const(EncSeq)[] seqs) pure nothrow
+{
+    ensureSlice(st.contArr, be - bs);
+    size_t n = 0;
+    size_t p = bs;
+    foreach (sq; seqs)
+    {
+        if (sq.litLen > 0)
+        {
+            st.contArr[n .. n + sq.litLen] = data[p .. p + sq.litLen];
+            n += sq.litLen;
+            p += sq.litLen;
+        }
+        p += sq.matchLen;
+    }
+    if (p < be)
+    {
+        immutable size_t tail = be - p;
+        st.contArr[n .. n + tail] = data[p .. be];
+        n += tail;
+    }
+    return n;
+}
+
+/// Fast order-0 literal encoder for Level 1: picks among raw, RLE, repeat, and
+/// order-0 tANS directly over `st.contArr[0 .. nLit]`.
+private bool encodeV2LiteralsOrder0Fast(
+    ref ZphV2EncState st,
+    size_t nLit,
+    scope ubyte[] dst,
+    ref size_t pos) pure nothrow
+{
+    if (nLit == 0)
+        return true;
+
+    scope const(ubyte)[] vals = st.contArr[0 .. nLit];
+    uint[256] cnt;
+    bool allSame = true;
+    immutable ubyte v0 = vals[0];
+    uint maxSym = 0;
+    uint pres = 0;
+    foreach (b; vals)
+    {
+        if (b != v0)
+            allSame = false;
+        if (b > maxSym)
+            maxSym = b;
+        if (cnt[b]++ == 0)
+            ++pres;
+    }
+
+    ZphV2LitCoding chosen = ZphV2LitCoding.raw;
+    ulong bestCost = cast(ulong) nLit * 8 * zphPriceOne + 8 * zphPriceOne;
+    uint chosenPLog = 0;
+    ushort[256] chosenNorm = 0;
+
+    if (allSame)
+    {
+        chosen = ZphV2LitCoding.rle;
+    }
+    else
+    {
+        if (st.saved.litSaved.valid
+            && st.saved.litSaved.context == ZphV2LitContext.order0)
+        {
+            bool canRep = true;
+            foreach (s; 0 .. 256)
+            {
+                if (cnt[s] > 0 && st.saved.litSaved.norm[0][s] == 0)
+                {
+                    canRep = false;
+                    break;
+                }
+            }
+            if (canRep)
+            {
+                immutable ulong repCost = 8 * zphPriceOne
+                    + tableCodedCost(cnt[], 256, st.saved.litSaved.norm[0][],
+                        st.saved.litSaved.probLog);
+                if (repCost < bestCost)
+                {
+                    bestCost = repCost;
+                    chosen = ZphV2LitCoding.repeat;
+                }
+            }
+        }
+
+        if (pres >= 2)
+        {
+            immutable uint pl = chooseTableLog(zphMaxLog, nLit, maxSym, pres);
+            ushort[256] norm;
+            bool dummyR = false;
+            ubyte dummyRs = 0;
+            if (buildNormForBucket(cnt[], 256, pl, norm[], dummyR, dummyRs).ok
+                && !dummyR)
+            {
+                ensureSlice(st.descBuf, 4096);
+                auto d = writeTableDesc(norm[], 256, pl, st.descBuf);
+                if (d.ok)
+                {
+                    immutable ulong tc = (d.value + 3) * 8 * zphPriceOne
+                        + tableCodedCost(cnt[], 256, norm[], pl);
+                    if (tc < bestCost)
+                    {
+                        bestCost = tc;
+                        chosen = ZphV2LitCoding.tans;
+                        chosenPLog = pl;
+                        chosenNorm[] = norm[];
+                    }
+                }
+            }
+        }
+    }
+
+    if (pos >= dst.length)
+        return false;
+    dst[pos++] = cast(ubyte)(cast(uint) chosen
+        | (cast(uint) ZphV2LitTransform.none << 2)
+        | (cast(uint) ZphV2LitContext.order0 << 4));
+
+    if (chosen == ZphV2LitCoding.raw)
+    {
+        if (dst.length - pos < nLit)
+            return false;
+        dst[pos .. pos + nLit] = vals[];
+        pos += nLit;
+        return true;
+    }
+    if (chosen == ZphV2LitCoding.rle)
+    {
+        if (pos >= dst.length)
+            return false;
+        dst[pos++] = v0;
+        return true;
+    }
+
+    if (chosen == ZphV2LitCoding.tans)
+    {
+        auto dw = writeTableDesc(chosenNorm[], 256, chosenPLog, dst[pos .. $]);
+        if (!dw.ok)
+            return false;
+        pos += dw.value;
+
+        st.saved.litSaved.valid = true;
+        st.saved.litSaved.context = ZphV2LitContext.order0;
+        st.saved.litSaved.kLog = 0;
+        st.saved.litSaved.probLog = chosenPLog;
+        st.saved.litSaved.rleMask = 0;
+        st.saved.litSaved.rleSyms = 0;
+        st.saved.litSaved.norm[0][] = chosenNorm[];
+        st.saved.litSaved.et.reset();
+        if (!buildTansEncTable(st.saved.litSaved.et, 0, chosenNorm[], 256,
+                chosenPLog).ok)
+            return false;
+    }
+
+    ensureSlice(st.streamBuf, nLit + (nLit >> 2) + 512);
+    auto er = tansEncodeWithTable(vals, st.saved.litSaved.et, st.streamBuf, 0);
+    if (!er.ok || !putVarint(dst, pos, er.value) || dst.length - pos < er.value)
+        return false;
+    dst[pos .. pos + er.value] = st.streamBuf[0 .. er.value];
+    pos += er.value;
+    return true;
 }
 
 private struct SeqFamilyPlan
@@ -2045,59 +2375,83 @@ private void planV2SequencesSection(
     uint[7] reps,
     ZphV2EncOptions opts,
     out SeqSectionPlan ssp,
-    bool fastMode = false) pure nothrow
+    bool fastMode = false,
+    bool precomputedCodes = false) pure nothrow
 {
     ssp = SeqSectionPlan.init;
     immutable size_t nSeq = seqs.length;
     if (nSeq == 0)
         return;
 
-    ensureSlice(st.llCodes, nSeq);
-    ensureSlice(st.mlCodes, nSeq);
-    ensureSlice(st.ofCodes, nSeq);
-    ensureSlice(st.ofExtra, nSeq);
-    ensureSlice(st.alNibbles, nSeq);
-
     size_t nAlign = 0;
     ulong extraTotalBits = 0;
-    foreach (i, sq; seqs)
+    if (!precomputedCodes)
     {
-        immutable uint llC = v2LenCode(sq.litLen);
-        immutable uint mlC = v2MlCodeOf(sq.matchLen - 1);
-        st.llCodes[i] = cast(ubyte) llC;
-        st.mlCodes[i] = cast(ubyte) mlC;
-        uint ofx = 0;
-        immutable uint ofC = findV2OffCode(reps, sq.litLen, sq.offset, ofx);
-        v2UpdateReps(reps, sq.litLen, ofC, ofx);
-        st.ofCodes[i] = cast(ubyte) ofC;
-        st.ofExtra[i] = ofx;
-        extraTotalBits += cast(ulong)(v2LenBitsTable[llC] + v2MlBitsTable[mlC]
-            + v2OffBitsTable[ofC]) * zphPriceOne;
-        if (ofC >= zphV2AlignThreshold)
-            st.alNibbles[nAlign++] = cast(ubyte)(ofx & 0x0Fu);
+        ensureSlice(st.llCodes, nSeq);
+        ensureSlice(st.mlCodes, nSeq);
+        ensureSlice(st.ofCodes, nSeq);
+        ensureSlice(st.ofExtra, nSeq);
+        ensureSlice(st.alNibbles, nSeq);
+
+        foreach (i, sq; seqs)
+        {
+            immutable uint llC = v2LenCode(sq.litLen);
+            immutable uint mlC = v2MlCodeOf(sq.matchLen - 1);
+            st.llCodes[i] = cast(ubyte) llC;
+            st.mlCodes[i] = cast(ubyte) mlC;
+            uint ofx = 0;
+            immutable uint ofC = findV2OffCode(reps, sq.litLen, sq.offset, ofx);
+            v2UpdateReps(reps, sq.litLen, ofC, ofx);
+            st.ofCodes[i] = cast(ubyte) ofC;
+            st.ofExtra[i] = ofx;
+            extraTotalBits += cast(ulong)(v2LenBitsTable[llC] + v2MlBitsTable[mlC]
+                + v2OffBitsTable[ofC]) * zphPriceOne;
+            if (ofC >= zphV2AlignThreshold)
+                st.alNibbles[nAlign++] = cast(ubyte)(ofx & 0x0Fu);
+        }
     }
 
     ensureSlice(st.ctxScratch, nSeq);
     ssp.llPlan = planSeqFamily(st, st.llCodes[0 .. nSeq], null, zphV2LenSymbols,
         1, false, 0, opts.forceSeqRepeat, st.saved.llSaved, fastMode);
 
-    foreach (i; 0 .. nSeq)
-        st.ctxScratch[i] = st.llCodes[i] == 0 ? 0 : 1;
-    ssp.mlPlan = planSeqFamily(st, st.mlCodes[0 .. nSeq],
-        st.ctxScratch[0 .. nSeq], zphV2MlSymbols, 2, true, opts.forceMlCtx,
-        opts.forceSeqRepeat, st.saved.mlSaved, fastMode);
+    immutable bool allowMlCtx = opts.level >= 4 || opts.forceMlCtx >= 0;
+    if (allowMlCtx)
+    {
+        foreach (i; 0 .. nSeq)
+            st.ctxScratch[i] = st.llCodes[i] == 0 ? 0 : 1;
+        ssp.mlPlan = planSeqFamily(st, st.mlCodes[0 .. nSeq],
+            st.ctxScratch[0 .. nSeq], zphV2MlSymbols, 2, true, opts.forceMlCtx,
+            opts.forceSeqRepeat, st.saved.mlSaved, fastMode);
+    }
+    else
+    {
+        ssp.mlPlan = planSeqFamily(st, st.mlCodes[0 .. nSeq],
+            null, zphV2MlSymbols, 1, false, 0,
+            opts.forceSeqRepeat, st.saved.mlSaved, fastMode);
+    }
 
-    foreach (i; 0 .. nSeq)
-        st.ctxScratch[i] = cast(ubyte) v2OfBucket(st.mlCodes[i]);
-    ssp.ofPlan = planSeqFamily(st, st.ofCodes[0 .. nSeq],
-        st.ctxScratch[0 .. nSeq], zphV2OffSymbols, 4, true, opts.forceOfCtx,
-        opts.forceSeqRepeat, st.saved.ofSaved, fastMode);
+    immutable bool allowOfCtx = opts.level >= 3 || opts.forceOfCtx >= 0;
+    if (allowOfCtx)
+    {
+        foreach (i; 0 .. nSeq)
+            st.ctxScratch[i] = cast(ubyte) v2OfBucket(st.mlCodes[i]);
+        ssp.ofPlan = planSeqFamily(st, st.ofCodes[0 .. nSeq],
+            st.ctxScratch[0 .. nSeq], zphV2OffSymbols, 4, true, opts.forceOfCtx,
+            opts.forceSeqRepeat, st.saved.ofSaved, fastMode);
+    }
+    else
+    {
+        ssp.ofPlan = planSeqFamily(st, st.ofCodes[0 .. nSeq],
+            null, zphV2OffSymbols, 1, false, 0,
+            opts.forceSeqRepeat, st.saved.ofSaved, fastMode);
+    }
 
     ZphV2AlignMode alMode = ZphV2AlignMode.off;
     ubyte alRle = 0;
     SeqFamilyPlan alPlan;
     ulong alSavingsOrCost = 0;
-    if (nAlign > 0 && opts.forceAlign != 0)
+    if (nAlign > 0 && opts.forceAlign != 0 && (opts.level >= 3 || opts.forceAlign > 0))
     {
         immutable ulong offAlCost = nAlign * 4 * zphPriceOne;
         uint[16] alCnt = 0;
@@ -2167,14 +2521,15 @@ private bool encodeV2SequencesSection(
     uint[7] reps,
     ZphV2EncOptions opts,
     scope ubyte[] dst,
-    ref size_t pos) pure nothrow
+    ref size_t pos,
+    bool precomputedCodes = false) pure nothrow
 {
     immutable size_t nSeq = seqs.length;
     if (nSeq == 0)
         return true;
 
     SeqSectionPlan ssp;
-    planV2SequencesSection(st, seqs, reps, opts, ssp);
+    planV2SequencesSection(st, seqs, reps, opts, ssp, false, precomputedCodes);
 
     if (dst.length - pos < 2)
         return false;
@@ -2583,7 +2938,22 @@ package Result!size_t encodeV2SyncGroupBlocks(
 
     st.resetSyncPoint();
     size_t hashNext = 0;
-    if (cfg.parser == V2ParserKind.lazy_)
+    if (cfg.parser == V2ParserKind.fast_)
+    {
+        ensureSlice(st.head, size_t(2) << cfg.hashLog);
+        st.head[0 .. size_t(2) << cfg.hashLog] = zphNoPos;
+        immutable size_t warmup = 32_768;
+        immutable size_t warmStart = gp.gStart > warmup ? gp.gStart - warmup : 0;
+        immutable size_t last4 = lzAll.length >= 4 ? lzAll.length - 3 : 0;
+        immutable size_t lim = gp.gStart < last4 ? gp.gStart : last4;
+        for (size_t p = warmStart; p < lim; p += 2)
+        {
+            immutable size_t bh = cast(size_t) hash4Bits(lzAll, p, cfg.hashLog) << 1;
+            st.head[bh + 1] = st.head[bh];
+            st.head[bh] = cast(uint) p;
+        }
+    }
+    else if (cfg.parser == V2ParserKind.lazy_)
     {
         ensureSlice(st.head, size_t(1) << cfg.hashLog);
         ensureSlice(st.chain, size_t(1) << cfg.chainLog);
@@ -2657,10 +3027,24 @@ package Result!size_t encodeV2SyncGroupBlocks(
             putVarint(outBuf, outPos, decSize);
             outBuf[outPos .. outPos + decSize] = lzBlk[];
             outPos += decSize;
-            if (kind == V2BlockClass.forceRaw && cfg.parser == V2ParserKind.lazy_)
-                insertHashUpTo(lzAll, hashNext, be, st.head, st.chain,
-                    cfg.useHead2 ? st.head2[0 .. 65_536] : null,
-                    cfg.hashLog, (size_t(1) << cfg.chainLog) - 1);
+            if (kind == V2BlockClass.forceRaw)
+            {
+                if (cfg.parser == V2ParserKind.lazy_)
+                    insertHashUpTo(lzAll, hashNext, be, st.head, st.chain,
+                        cfg.useHead2 ? st.head2[0 .. 65_536] : null,
+                        cfg.hashLog, (size_t(1) << cfg.chainLog) - 1);
+                else if (cfg.parser == V2ParserKind.fast_)
+                {
+                    immutable size_t last4 = lzAll.length >= 4 ? lzAll.length - 3 : 0;
+                    immutable size_t lim = be < last4 ? be : last4;
+                    for (size_t p = bs; p < lim; p += 4)
+                    {
+                        immutable size_t bIdx = cast(size_t) hash4Bits(lzAll, p, cfg.hashLog) << 1;
+                        st.head[bIdx + 1] = st.head[bIdx];
+                        st.head[bIdx] = cast(uint) p;
+                    }
+                }
+            }
             continue;
         }
 
@@ -2668,7 +3052,11 @@ package Result!size_t encodeV2SyncGroupBlocks(
         uint[7] newReps = void;
         V2BlockStats bestStats;
         ulong bestCost = 0;
-        if (cfg.parser == V2ParserKind.lazy_)
+        if (cfg.parser == V2ParserKind.fast_)
+        {
+            nSeq = parseV2FastBlock(st, lzAll, bs, be, cfg, window, st.reps, newReps);
+        }
+        else if (cfg.parser == V2ParserKind.lazy_)
         {
             nSeq = parseV2LazyBlock(st, lzAll, bs, be, hashNext, cfg,
                 window, st.reps, newReps);
@@ -2781,19 +3169,31 @@ package Result!size_t encodeV2SyncGroupBlocks(
             }
         }
 
-        immutable size_t nLit = collectV2Literals(st, lzAll, bs, be,
-            st.seqs[0 .. nSeq], st.reps);
+        immutable bool fastLits = opts.level == 1
+            && !opts.enableInlineModes
+            && opts.forceLitTransform < 0
+            && opts.forceLitContext < 0
+            && opts.forceLitCoding < 0;
+
+        immutable size_t nLit = fastLits
+            ? collectV2LiteralsRaw(st, lzAll, bs, be, st.seqs[0 .. nSeq])
+            : collectV2Literals(st, lzAll, bs, be, st.seqs[0 .. nSeq], st.reps);
 
         auto savedBackup = st.saved;
         size_t compPos = 0;
         bool okBlk = putVarint(st.blockBuf, compPos, nLit)
             && putVarint(st.blockBuf, compPos, nSeq);
         if (okBlk)
-            okBlk = encodeV2LiteralsSection(st, nLit, nSeq, opts,
-                st.blockBuf, compPos);
+            okBlk = fastLits
+                ? encodeV2LiteralsOrder0Fast(st, nLit, st.blockBuf, compPos)
+                : encodeV2LiteralsSection(st, nLit, nSeq, opts, st.blockBuf, compPos);
         if (okBlk)
+        {
+            immutable bool precomputed = cfg.parser == V2ParserKind.fast_
+                && opts.forceAlign <= 0;
             okBlk = encodeV2SequencesSection(st, st.seqs[0 .. nSeq],
-                st.reps, opts, st.blockBuf, compPos);
+                st.reps, opts, st.blockBuf, compPos, precomputed);
+        }
 
         if (!okBlk || (opts.forceBlockType != ZphV2BlockType.compressed
                 && compPos >= decSize))
@@ -2809,7 +3209,7 @@ package Result!size_t encodeV2SyncGroupBlocks(
         }
 
         st.reps = newReps;
-        if (cfg.parser != V2ParserKind.lazy_)
+        if (!isNonOptimalParser(cfg.parser))
         {
             st.carriedPrices.build(bestStats);
             st.carriedStats = bestStats;
@@ -2884,7 +3284,7 @@ Result!size_t zphV2EncodeFrame(
                 cfg.enableSplit && !opts.disableBlockSplit, opts, null);
             if (groups[gi].hasFilter)
                 anyFilter = true;
-            if (cfg.parser != V2ParserKind.lazy_)
+            if (!isNonOptimalParser(cfg.parser))
             {
                 foreach (bi, kind; groups[gi].kinds)
                 {
@@ -2895,7 +3295,7 @@ Result!size_t zphV2EncodeFrame(
         }
 
         scope const(ubyte)[] lzAll = input;
-        if (anyFilter || (cfg.parser != V2ParserKind.lazy_ && activeSpans.length > 0))
+        if (anyFilter || (!isNonOptimalParser(cfg.parser) && activeSpans.length > 0))
         {
             ensureSlice(st.lzInput, input.length);
             ubyte[] lzMut = st.lzInput[0 .. input.length];
@@ -2915,7 +3315,7 @@ Result!size_t zphV2EncodeFrame(
         }
 
         uint[] rmfTable;
-        if (cfg.parser != V2ParserKind.lazy_ && activeSpans.length > 0)
+        if (!isNonOptimalParser(cfg.parser) && activeSpans.length > 0)
         {
             ensureSlice(st.son, input.length);
             rmfTable = st.son[0 .. input.length];

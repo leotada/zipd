@@ -11,7 +11,10 @@ import zipd.cli.exitcode : exitInvalidArgs, exitCodeFor;
 version (Symgc_druntime_hooks)
 {
     import symgc.gcobj : _d_register_sdc_gc;
-    extern(C) __gshared string[] rt_options = ["gcopt=gc:sdcq"];
+    // Keep symgc linked and selectable via `--DRT-gcopt=gc:sdcq`, while
+    // defaulting to conservative GC until the 16T concurrent allocation
+    // overlap bug in `sdcq` is resolved.
+    extern(C) __gshared string[] rt_options = ["gcopt=gc:conservative"];
     export extern(C) __gshared const(void)* _symgc_anchor = &_d_register_sdc_gc;
 }
 

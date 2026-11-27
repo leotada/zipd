@@ -359,6 +359,7 @@ struct RevLsbBitWriter
     }
 
     /// Writes the low `n` bits (0 <= n <= 32) immediately preceding all prior bits.
+    pragma(inline, true)
     void writeBits(scope ubyte[] dst, ulong value, uint n) pure nothrow @nogc
     {
         if (n == 0 || overflow)
@@ -400,6 +401,7 @@ struct RevLsbBitWriter
     }
 }
 
+pragma(inline, true)
 private uint tansInitState(ref const(TansEncTable) et, uint tableIdx, ubyte sym) pure nothrow @nogc
 {
     immutable size_t base = cast(size_t) tableIdx << et.probLog;
@@ -410,6 +412,7 @@ private uint tansInitState(ref const(TansEncTable) et, uint tableIdx, ubyte sym)
     return et.stateTable[base + idx];
 }
 
+pragma(inline, true)
 private uint tansEncodeStep(
     ref const(TansEncTable) et,
     uint tableIdx,
@@ -555,8 +558,80 @@ Result!size_t tansEncodeWithTable(
 
     if (src.length > lanes)
     {
-        foreach_reverse (i; 0 .. src.length - lanes)
+        size_t i = src.length - lanes;
+        while ((i & 3) != 0)
+        {
+            --i;
             st[i & 3] = tansEncodeStep(et, tableIdx, st[i & 3], src[i], bw, dst);
+        }
+
+        if (i >= 4 && !bw.overflow)
+        {
+            uint s0 = st[0];
+            uint s1 = st[1];
+            uint s2 = st[2];
+            uint s3 = st[3];
+            immutable size_t base = cast(size_t) tableIdx << probLog;
+            scope const symTT = et.symTT[tableIdx][];
+            scope const stateTbl = et.stateTable[base .. base + tableSize];
+            ulong bc = bw.bitContainer;
+            uint bn = bw.bitCount;
+            size_t wp = bw.pos;
+            immutable size_t minP = bw.minPos;
+
+            while (i >= 4 && wp >= minP + 8)
+            {
+                {
+                    const tt = symTT[src[i - 1]];
+                    immutable uint nb = cast(uint)((cast(int) s3 + tt.deltaNbBits) >> 16);
+                    bc = (bc << nb) | (s3 & ((1uL << nb) - 1));
+                    bn += nb;
+                    s3 = stateTbl[cast(size_t)((cast(int) s3 >> nb) + tt.deltaFindState)];
+                }
+                {
+                    const tt = symTT[src[i - 2]];
+                    immutable uint nb = cast(uint)((cast(int) s2 + tt.deltaNbBits) >> 16);
+                    bc = (bc << nb) | (s2 & ((1uL << nb) - 1));
+                    bn += nb;
+                    s2 = stateTbl[cast(size_t)((cast(int) s2 >> nb) + tt.deltaFindState)];
+                }
+                {
+                    const tt = symTT[src[i - 3]];
+                    immutable uint nb = cast(uint)((cast(int) s1 + tt.deltaNbBits) >> 16);
+                    bc = (bc << nb) | (s1 & ((1uL << nb) - 1));
+                    bn += nb;
+                    s1 = stateTbl[cast(size_t)((cast(int) s1 >> nb) + tt.deltaFindState)];
+                }
+                {
+                    const tt = symTT[src[i - 4]];
+                    immutable uint nb = cast(uint)((cast(int) s0 + tt.deltaNbBits) >> 16);
+                    bc = (bc << nb) | (s0 & ((1uL << nb) - 1));
+                    bn += nb;
+                    s0 = stateTbl[cast(size_t)((cast(int) s0 >> nb) + tt.deltaFindState)];
+                }
+                while (bn >= 8)
+                {
+                    bn -= 8;
+                    dst[--wp] = cast(ubyte)(bc >> bn);
+                }
+                bc &= (1uL << bn) - 1;
+                i -= 4;
+            }
+
+            st[0] = s0;
+            st[1] = s1;
+            st[2] = s2;
+            st[3] = s3;
+            bw.bitContainer = bc;
+            bw.bitCount = bn;
+            bw.pos = wp;
+        }
+
+        while (i > 0)
+        {
+            --i;
+            st[i & 3] = tansEncodeStep(et, tableIdx, st[i & 3], src[i], bw, dst);
+        }
     }
 
     writeRevInitStates(bw, dst, st[], lanes, probLog, tableSize);

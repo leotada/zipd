@@ -9,7 +9,8 @@ importPaths "source"
 dflags "-preview=dip1000"
 
 buildType "release" {
-    dflags "-preview=dip1000" "-O" "-release" "-inline"
+    dflags "-preview=dip1000" "-O" "-release" "-inline" platform="dmd"
+    dflags "-preview=dip1000" "-O" "-release" "-mcpu=native" platform="ldc"
 }
 
 dependency "zipd:compressor" path="../compressor"

@@ -654,20 +654,26 @@ void v2CopyMatch(
 
 /// Copies 16 bytes from `src[sAt .. sAt + 16]` to `dst[dAt .. dAt + 16]` without slice-copy hooks.
 pragma(inline, true)
+pragma(inline, true)
 package void v2Copy16At(
     scope ubyte[] dst,
     size_t dAt,
     scope const(ubyte)[] src,
     size_t sAt) pure nothrow @nogc
 {
-    immutable uint w0 = load32LE(src, sAt);
-    immutable uint w1 = load32LE(src, sAt + 4);
-    immutable uint w2 = load32LE(src, sAt + 8);
-    immutable uint w3 = load32LE(src, sAt + 12);
-    store32LE(dst, dAt, w0);
-    store32LE(dst, dAt + 4, w1);
-    store32LE(dst, dAt + 8, w2);
-    store32LE(dst, dAt + 12, w3);
+    immutable ubyte[16] tmp = src[sAt .. sAt + 16];
+    dst[dAt .. dAt + 16] = tmp[];
+}
+
+pragma(inline, true)
+package void v2Copy8At(
+    scope ubyte[] dst,
+    size_t dAt,
+    scope const(ubyte)[] src,
+    size_t sAt) pure nothrow @nogc
+{
+    immutable ubyte[8] tmp = src[sAt .. sAt + 8];
+    dst[dAt .. dAt + 8] = tmp[];
 }
 
 /// Fast wildcopy variant for decoder window buffers with >= 16 bytes slack past `pos + len`.
@@ -696,6 +702,17 @@ package void v2CopyMatchWild(
         {
             v2Copy16At(dst, pos + done, dst, from + done);
             done += 16;
+        }
+        return;
+    }
+    if (offset >= 8 && pos + len + 8 <= dst.length)
+    {
+        immutable size_t from = pos - offset;
+        size_t done = 0;
+        while (done < len)
+        {
+            v2Copy8At(dst, pos + done, dst, from + done);
+            done += 8;
         }
         return;
     }

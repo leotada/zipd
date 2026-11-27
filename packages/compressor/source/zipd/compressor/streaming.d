@@ -32,7 +32,8 @@ import zipd.compressor.zstd_dec : zstdDecodeToSink;
 import zipd.compressor.zstd_frame : isZstdMagic;
 import zipd.compressor.zph_dec : zphDecodeToSink;
 import zipd.compressor.zph_format : isZphMagic;
-import zipd.compressor.zph_v2_enc : ZphV2EncOptions, zphV2EncodeBound;
+import zipd.compressor.zph_v2_enc : ZphV2EncOptions, ZphV2EncState,
+    zphV2EncodeBound, zphV2EncodeFrame;
 import zipd.compressor.zph_v2_format : ZphSidxEntry, ZphV2BlockType,
     ZphV2Filter, writeV2SidxFooter;
 import zipd.compressor.zph_v2_mt : zphDecodeToSinkMT, zphV2EncodeFrameMT;
@@ -427,14 +428,27 @@ private Result!CompressionStats encodeZphV2MultiFrameStream(
     ZphSidxEntry[] sidxEntries;
 
     size_t activeFrames = 1;
-    if (wantThreads > 1 && frameBytes < (64uL << 20))
+    size_t intraThreads = 1;
+    if (wantThreads > 1)
     {
-        activeFrames = frameBytes >= (32uL << 20) ? 2 : 4;
-        if (activeFrames > wantThreads)
-            activeFrames = wantThreads;
+        if (opts.level <= 3 && frameBytes <= (16uL << 20))
+        {
+            activeFrames = wantThreads < 16 ? wantThreads : 16;
+            intraThreads = 1;
+        }
+        else if (frameBytes < (64uL << 20))
+        {
+            activeFrames = frameBytes >= (32uL << 20) ? 2 : 4;
+            if (activeFrames > wantThreads)
+                activeFrames = wantThreads;
+            intraThreads = wantThreads / activeFrames >= 1
+                ? wantThreads / activeFrames : 1;
+        }
+        else
+        {
+            intraThreads = wantThreads;
+        }
     }
-    immutable size_t intraThreads = wantThreads / activeFrames >= 1
-        ? wantThreads / activeFrames : 1;
 
     if (activeFrames <= 1)
     {
@@ -476,6 +490,7 @@ private Result!CompressionStats encodeZphV2MultiFrameStream(
         {
             ubyte state;
             size_t index;
+            ubyte[] inputBuf;
             ubyte[] input;
             ubyte[] output;
             size_t outputLen;
@@ -503,13 +518,14 @@ private Result!CompressionStats encodeZphV2MultiFrameStream(
             }
         }
 
-        immutable size_t nSlots = activeFrames * 2;
+        immutable size_t nSlots = activeFrames <= 4 ? activeFrames * 2 : activeFrames + 2;
         auto pool = new ZphFramePool(nSlots, opts, intraThreads);
 
         auto workers = new Thread[activeFrames];
         foreach (wi; 0 .. activeFrames)
         {
             workers[wi] = spawnThread(() @safe nothrow {
+                ZphV2EncState workerSt;
                 while (true)
                 {
                     size_t slot = size_t.max;
@@ -548,8 +564,10 @@ private Result!CompressionStats encodeZphV2MultiFrameStream(
                         immutable size_t need = zphV2EncodeBound(inSlice.length);
                         if (outBuf.length < need)
                             outBuf = new ubyte[need];
-                        auto er = zphV2EncodeFrameMT(inSlice, outBuf,
-                            pool.opts, pool.intraThreads);
+                        auto er = pool.intraThreads <= 1
+                            ? zphV2EncodeFrame(workerSt, inSlice, outBuf, pool.opts)
+                            : zphV2EncodeFrameMT(inSlice, outBuf,
+                                pool.opts, pool.intraThreads);
                         if (!er.ok)
                             err = er.error;
                         else
@@ -652,19 +670,30 @@ private Result!CompressionStats encodeZphV2MultiFrameStream(
                     }
                     else
                     {
-                        auto rd = src.readUpToFn(frameBytes);
-                        if (!rd.ok)
+                        if (pool.slots[emptySlot].inputBuf.length < frameBytes)
+                            pool.slots[emptySlot].inputBuf = new ubyte[frameBytes];
+                        size_t gotPos = 0;
+                        while (gotPos < frameBytes)
                         {
-                            writeErr = rd.error;
-                            break;
+                            auto rd = src.readIntoFn(pool.slots[emptySlot].inputBuf[gotPos .. frameBytes]);
+                            if (!rd.ok)
+                            {
+                                writeErr = rd.error;
+                                break;
+                            }
+                            if (rd.value == 0)
+                                break;
+                            gotPos += rd.value;
                         }
-                        chunk = rd.value;
-                        if (chunk.length == 0)
+                        if (!writeErr.ok)
+                            break;
+                        if (gotPos == 0)
                         {
                             eof = true;
                             continue;
                         }
-                        if (chunk.length < frameBytes)
+                        chunk = pool.slots[emptySlot].inputBuf[0 .. gotPos];
+                        if (gotPos < frameBytes)
                             eof = true;
                     }
 

@@ -42,6 +42,7 @@ struct ExtraBitsWriter
     }
 
     /// Append the low `nBits` (0..31) of `value`.
+    pragma(inline, true)
     void writeBits(uint value, uint nBits) pure nothrow @nogc scope
     {
         assert(nBits <= 31);
@@ -128,6 +129,7 @@ struct ExtraBitsReader
 
     /// True when at least 16 bytes remain, guaranteeing `readPairFast`
     /// followed by `readOneFast` stay within slice bounds.
+    pragma(inline, true)
     bool hasFastRoom() const pure nothrow @nogc scope
     {
         return pos + 16 <= src.length;
@@ -135,6 +137,7 @@ struct ExtraBitsReader
 
     /// Read two bitfields `(n1, n2)` (`n1 <= 24`, `n2 <= 24`,
     /// `n1 + n2 <= 48`) using a single 64-bit load. Requires `hasFastRoom`.
+    pragma(inline, true)
     void readPairFast(uint n1, out uint v1, uint n2, out uint v2)
         pure nothrow @nogc scope
     {
@@ -150,6 +153,7 @@ struct ExtraBitsReader
 
     /// Read one bitfield `n` (`n <= 31`) using a 64-bit load. Requires at
     /// least 8 bytes remaining (`pos + 8 <= src.length`).
+    pragma(inline, true)
     void readOneFast(uint n, out uint v) pure nothrow @nogc scope
     {
         assert(n <= 31);
@@ -159,6 +163,32 @@ struct ExtraBitsReader
         const uint tot = bitOff + n;
         pos += tot >> 3;
         bitOff = tot & 7;
+    }
+
+    /// Read three bitfields `(n1, n2, n3)` (`n_i <= 31`) using a single
+    /// 64-bit load when `n1 + n2 + n3 <= 56`, otherwise falling back to
+    /// `readPairFast` + `readOneFast`. Requires `hasFastRoom`.
+    pragma(inline, true)
+    void readTripleFast(uint n1, out uint v1, uint n2, out uint v2,
+        uint n3, out uint v3) pure nothrow @nogc scope
+    {
+        assert(n1 <= 31 && n2 <= 31 && n3 <= 31);
+        assert(hasFastRoom());
+        if (n1 + n2 + n3 <= 56)
+        {
+            const ulong w = load64LE(src, pos) >> bitOff;
+            v1 = n1 == 0 ? 0 : cast(uint)(w & ((1UL << n1) - 1));
+            v2 = n2 == 0 ? 0 : cast(uint)((w >> n1) & ((1UL << n2) - 1));
+            v3 = n3 == 0 ? 0 : cast(uint)((w >> (n1 + n2)) & ((1UL << n3) - 1));
+            const uint tot = bitOff + n1 + n2 + n3;
+            pos += tot >> 3;
+            bitOff = tot & 7;
+        }
+        else
+        {
+            readPairFast(n1, v1, n2, v2);
+            readOneFast(n3, v3);
+        }
     }
 
     /// Safe byte-by-byte bit reader for the end of the stream.

@@ -40,12 +40,14 @@ uint zphMaxLogForTables(uint numTables) pure nothrow @nogc
 }
 
 /// Read little-endian 16-bit integer at `s[p .. p + 2]`.
+pragma(inline, true)
 ushort load16LE(scope const(ubyte)[] s, size_t p) pure nothrow @nogc
 {
     return cast(ushort)(s[p] | (cast(uint) s[p + 1] << 8));
 }
 
 /// Read little-endian 32-bit integer at `s[p .. p + 4]`.
+pragma(inline, true)
 uint load32LE(scope const(ubyte)[] s, size_t p) pure nothrow @nogc
 {
     return s[p] | (cast(uint) s[p + 1] << 8)
@@ -53,6 +55,7 @@ uint load32LE(scope const(ubyte)[] s, size_t p) pure nothrow @nogc
 }
 
 /// Write little-endian 16-bit integer at `d[p .. p + 2]`.
+pragma(inline, true)
 void store16LE(scope ubyte[] d, size_t p, ushort v) pure nothrow @nogc
 {
     d[p]     = cast(ubyte)(v & 0xFF);
@@ -60,6 +63,7 @@ void store16LE(scope ubyte[] d, size_t p, ushort v) pure nothrow @nogc
 }
 
 /// Write little-endian 32-bit integer at `d[p .. p + 4]`.
+pragma(inline, true)
 void store32LE(scope ubyte[] d, size_t p, uint v) pure nothrow @nogc
 {
     d[p]     = cast(ubyte)(v & 0xFF);

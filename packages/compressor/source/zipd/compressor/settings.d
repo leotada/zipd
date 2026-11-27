@@ -79,6 +79,10 @@ size_t effectiveChunkSize(CompressionSettings s) pure nothrow @nogc @safe
         return s.chunkSize;
     if (s.container == ContainerKind.zph || s.codec == CodecId.zph)
     {
+        if (s.level <= 2)
+            return 4uL << 20;
+        if (s.level == 3)
+            return 8uL << 20;
         if (s.level <= 6)
             return 16uL << 20;
         if (s.level <= 8)
@@ -136,6 +140,13 @@ Result!CompressionSettings normalize(CompressionSettings s) pure nothrow @nogc @
     CompressionSettings zphS;
     zphS.codec = CodecId.zph;
     zphS.container = ContainerKind.zph;
+    zphS.level = 1;
+    assert(normalize(zphS).ok);
+    assert(effectiveChunkSize(zphS) == 4uL << 20);
+    zphS.level = 2;
+    assert(effectiveChunkSize(zphS) == 4uL << 20);
+    zphS.level = 3;
+    assert(effectiveChunkSize(zphS) == 8uL << 20);
     zphS.level = 6;
     assert(normalize(zphS).ok);
     assert(effectiveChunkSize(zphS) == 16uL << 20);

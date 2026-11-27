@@ -983,7 +983,7 @@ private ErrorInfo emitV2Literals(StateT)(
     return noError;
 }
 
-private ErrorInfo runV2FastBatchLoop(ZphV2LitTransform tr, StateT)(
+private ErrorInfo runV2FastBatchLoop(ZphV2LitTransform tr, bool useAlignMode, StateT)(
     scope const(ubyte)[] blk,
     size_t ebOff,
     size_t decodedSize,
@@ -1001,9 +1001,11 @@ private ErrorInfo runV2FastBatchLoop(ZphV2LitTransform tr, StateT)(
     scope const(ubyte)[] contSrc = pl.contIsRaw
         ? blk[pl.contRawOff .. pl.contRawOff + pl.contRawLen]
         : st.litBuf;
+    scope const(ubyte)[] llArr = st.llCodes[0 .. nSeq];
+    scope const(ubyte)[] mlArr = st.mlCodes[0 .. nSeq];
+    scope const(ubyte)[] ofArr = st.ofCodes[0 .. nSeq];
     auto eb = ExtraBitsReader(blk[ebOff .. $]);
     immutable size_t blockEnd = blockStart + decodedSize;
-    immutable bool useAlignMode = ps.alMode != ZphV2AlignMode.off;
     immutable bool alIsRle = ps.alMode == ZphV2AlignMode.rle;
 
     size_t o = blockStart;
@@ -1015,46 +1017,63 @@ private ErrorInfo runV2FastBatchLoop(ZphV2LitTransform tr, StateT)(
 
     foreach (i; 0 .. nSeq)
     {
-        immutable uint llC = st.llCodes[i];
-        immutable uint mlC = st.mlCodes[i];
-        immutable uint ofC = st.ofCodes[i];
+        immutable uint llC = llArr[i];
+        immutable uint mlC = mlArr[i];
+        immutable uint ofC = ofArr[i];
 
         immutable uint llBits = v2LenBitsTable[llC];
         immutable uint mlBits = v2MlBitsTable[mlC];
         immutable uint rawOfBits = v2OffBitsTable[ofC];
-        immutable bool useAlign = useAlignMode && ofC >= zphV2AlignThreshold;
-        immutable uint ebOfBits = useAlign ? (rawOfBits - 4u) : rawOfBits;
 
         uint llx = 0;
         uint mlx = 0;
-        uint ofxHi = 0;
-        if (eb.hasFastRoom())
+        uint ofx = 0;
+        static if (!useAlignMode)
         {
-            eb.readPairFast(llBits, llx, mlBits, mlx);
-            eb.readOneFast(ebOfBits, ofxHi);
+            if (eb.hasFastRoom())
+            {
+                eb.readTripleFast(llBits, llx, mlBits, mlx, rawOfBits, ofx);
+            }
+            else
+            {
+                if (!eb.readBitsSafe(llBits, llx)
+                    || !eb.readBitsSafe(mlBits, mlx)
+                    || !eb.readBitsSafe(rawOfBits, ofx))
+                    return corrupt("truncated ExtraBits stream");
+            }
         }
         else
         {
-            if (!eb.readBitsSafe(llBits, llx)
-                || !eb.readBitsSafe(mlBits, mlx)
-                || !eb.readBitsSafe(ebOfBits, ofxHi))
-                return corrupt("truncated ExtraBits stream");
+            immutable bool useAlign = ofC >= zphV2AlignThreshold;
+            immutable uint ebOfBits = useAlign ? (rawOfBits - 4u) : rawOfBits;
+            uint ofxHi = 0;
+            if (eb.hasFastRoom())
+            {
+                eb.readTripleFast(llBits, llx, mlBits, mlx, ebOfBits, ofxHi);
+            }
+            else
+            {
+                if (!eb.readBitsSafe(llBits, llx)
+                    || !eb.readBitsSafe(mlBits, mlx)
+                    || !eb.readBitsSafe(ebOfBits, ofxHi))
+                    return corrupt("truncated ExtraBits stream");
+            }
+            ofx = ofxHi;
+            if (useAlign)
+            {
+                uint alNib = ps.alRle;
+                if (!alIsRle)
+                {
+                    if (alIdx >= ps.nAlign)
+                        return corrupt("align nibbles underflow");
+                    alNib = st.alNibbles[alIdx++];
+                }
+                ofx = (ofxHi << 4) | alNib;
+            }
         }
 
         immutable uint litLen = v2LenBaseTable[llC] + llx;
         immutable uint matchLen = v2MlBaseTable[mlC] + 1u + mlx;
-        uint ofx = ofxHi;
-        if (useAlign)
-        {
-            uint alNib = ps.alRle;
-            if (!alIsRle)
-            {
-                if (alIdx >= ps.nAlign)
-                    return corrupt("align nibbles underflow");
-                alNib = st.alNibbles[alIdx++];
-            }
-            ofx = (ofxHi << 4) | alNib;
-        }
 
         if (litLen > 0)
         {
@@ -1264,18 +1283,36 @@ private ErrorInfo decodeV2CompressedBlock(
 
     if (!pl.isInline && !pl.contIsRle && pl.context != ZphV2LitContext.pos4)
     {
+        if (ps.alMode == ZphV2AlignMode.off)
+        {
+            final switch (pl.transform)
+            {
+                case ZphV2LitTransform.none:
+                    return runV2FastBatchLoop!(ZphV2LitTransform.none, false, ZphV2DecState)(
+                        blk, p, decodedSize, nLit, nSeq, blockFramePos, windowSize,
+                        pl, ps, st, st.reps, w.buf, blockStart);
+                case ZphV2LitTransform.subFirst:
+                    return runV2FastBatchLoop!(ZphV2LitTransform.subFirst, false, ZphV2DecState)(
+                        blk, p, decodedSize, nLit, nSeq, blockFramePos, windowSize,
+                        pl, ps, st, st.reps, w.buf, blockStart);
+                case ZphV2LitTransform.subAll:
+                    return runV2FastBatchLoop!(ZphV2LitTransform.subAll, false, ZphV2DecState)(
+                        blk, p, decodedSize, nLit, nSeq, blockFramePos, windowSize,
+                        pl, ps, st, st.reps, w.buf, blockStart);
+            }
+        }
         final switch (pl.transform)
         {
             case ZphV2LitTransform.none:
-                return runV2FastBatchLoop!(ZphV2LitTransform.none, ZphV2DecState)(
+                return runV2FastBatchLoop!(ZphV2LitTransform.none, true, ZphV2DecState)(
                     blk, p, decodedSize, nLit, nSeq, blockFramePos, windowSize,
                     pl, ps, st, st.reps, w.buf, blockStart);
             case ZphV2LitTransform.subFirst:
-                return runV2FastBatchLoop!(ZphV2LitTransform.subFirst, ZphV2DecState)(
+                return runV2FastBatchLoop!(ZphV2LitTransform.subFirst, true, ZphV2DecState)(
                     blk, p, decodedSize, nLit, nSeq, blockFramePos, windowSize,
                     pl, ps, st, st.reps, w.buf, blockStart);
             case ZphV2LitTransform.subAll:
-                return runV2FastBatchLoop!(ZphV2LitTransform.subAll, ZphV2DecState)(
+                return runV2FastBatchLoop!(ZphV2LitTransform.subAll, true, ZphV2DecState)(
                     blk, p, decodedSize, nLit, nSeq, blockFramePos, windowSize,
                     pl, ps, st, st.reps, w.buf, blockStart);
         }
@@ -1562,20 +1599,41 @@ package ErrorInfo executeV2BlockStageB(
     if (!ent.pl.isInline && !ent.pl.contIsRle
         && ent.pl.context != ZphV2LitContext.pos4)
     {
+        if (ent.ps.alMode == ZphV2AlignMode.off)
+        {
+            final switch (ent.pl.transform)
+            {
+                case ZphV2LitTransform.none:
+                    return runV2FastBatchLoop!(ZphV2LitTransform.none, false, V2DecodedEntropy)(
+                        blk, ent.ebOff, decodedSize, ent.nLit, ent.nSeq,
+                        blockFramePos, windowSize, ent.pl, ent.ps, ent, reps, dst,
+                        blockStart);
+                case ZphV2LitTransform.subFirst:
+                    return runV2FastBatchLoop!(ZphV2LitTransform.subFirst, false, V2DecodedEntropy)(
+                        blk, ent.ebOff, decodedSize, ent.nLit, ent.nSeq,
+                        blockFramePos, windowSize, ent.pl, ent.ps, ent, reps, dst,
+                        blockStart);
+                case ZphV2LitTransform.subAll:
+                    return runV2FastBatchLoop!(ZphV2LitTransform.subAll, false, V2DecodedEntropy)(
+                        blk, ent.ebOff, decodedSize, ent.nLit, ent.nSeq,
+                        blockFramePos, windowSize, ent.pl, ent.ps, ent, reps, dst,
+                        blockStart);
+            }
+        }
         final switch (ent.pl.transform)
         {
             case ZphV2LitTransform.none:
-                return runV2FastBatchLoop!(ZphV2LitTransform.none, V2DecodedEntropy)(
+                return runV2FastBatchLoop!(ZphV2LitTransform.none, true, V2DecodedEntropy)(
                     blk, ent.ebOff, decodedSize, ent.nLit, ent.nSeq,
                     blockFramePos, windowSize, ent.pl, ent.ps, ent, reps, dst,
                     blockStart);
             case ZphV2LitTransform.subFirst:
-                return runV2FastBatchLoop!(ZphV2LitTransform.subFirst, V2DecodedEntropy)(
+                return runV2FastBatchLoop!(ZphV2LitTransform.subFirst, true, V2DecodedEntropy)(
                     blk, ent.ebOff, decodedSize, ent.nLit, ent.nSeq,
                     blockFramePos, windowSize, ent.pl, ent.ps, ent, reps, dst,
                     blockStart);
             case ZphV2LitTransform.subAll:
-                return runV2FastBatchLoop!(ZphV2LitTransform.subAll, V2DecodedEntropy)(
+                return runV2FastBatchLoop!(ZphV2LitTransform.subAll, true, V2DecodedEntropy)(
                     blk, ent.ebOff, decodedSize, ent.nLit, ent.nSeq,
                     blockFramePos, windowSize, ent.pl, ent.ps, ent, reps, dst,
                     blockStart);
