@@ -757,6 +757,7 @@ struct V2OptSlot
 /// Reusable DP buffers for `optimalParseV2`.
 struct V2OptWorkspace
 {
+    uint[2][] slotPrice;
     V2OptSlot[2][] slots;
     uint[7][2][] expandedReps;
     uint[] edgePos;
@@ -772,6 +773,7 @@ private uint mapDistToV2OffCode(
     uint dist,
     out uint ofx) pure nothrow @nogc
 {
+    pragma(inline, true);
     if (litNz)
     {
         foreach (k; 0 .. zphV2NumReps)
@@ -843,9 +845,11 @@ size_t optimalParseV2(
     uint niceLen,
     size_t window,
     bool twoArrival,
-    bool tryMatchLitRep0) pure nothrow
+    bool tryMatchLitRep0,
+    uint sufLen = 0) pure nothrow
 {
     outReps = reps;
+    immutable uint effSuf = (sufLen > 0 && sufLen < niceLen) ? sufLen : niceLen;
     immutable size_t blkLen = be - bs;
     if (blkLen == 0)
         return 0;
@@ -854,6 +858,7 @@ size_t optimalParseV2(
     immutable size_t needSlots = v2OptSegCap + 2 * limNice + 32;
     if (ws.slots.length < needSlots)
     {
+        ws.slotPrice = new uint[2][needSlots];
         ws.slots = new V2OptSlot[2][needSlots];
         ws.expandedReps = new uint[7][2][needSlots];
     }
@@ -910,31 +915,21 @@ size_t optimalParseV2(
     while (seg < be)
     {
         immutable size_t segLimit = be - seg < v2OptSegCap ? (be - seg) : v2OptSegCap;
-        ws.slots[0][0] = V2OptSlot(pr.litLenPrice(pending), 0, 0, false,
+        immutable size_t segInit = segLimit + 2 * limNice + 16;
+        ws.slotPrice[1 .. segInit] = [uint.max, uint.max];
+        immutable uint initPrice = pr.litLenPrice(pending);
+        ws.slotPrice[0] = [initPrice, uint.max];
+        ws.slots[0][0] = V2OptSlot(initPrice, 0, 0, false,
             nSeq > 0, pending, 0, 0, 0, 0, outReps[0]);
         ws.slots[0][1] = V2OptSlot.init;
         ws.expandedReps[0][0] = outReps;
 
-        size_t lastInit = 0;
         size_t reach = 0;
         size_t endNode = 0;
         ubyte endSlot = 0;
         uint tailLen = 0;
         uint tailOff = 0;
         bool tailHadPendingLit = false;
-
-        void ensureSlotRange(size_t j)
-        {
-            if (j > lastInit)
-            {
-                foreach (q; lastInit + 1 .. j + 1)
-                {
-                    ws.slots[q][0].price = uint.max;
-                    ws.slots[q][1].price = uint.max;
-                }
-                lastInit = j;
-            }
-        }
 
         void relax(
             size_t j,
@@ -951,35 +946,37 @@ size_t optimalParseV2(
             uint rep0Hint)
         {
             pragma(inline, true);
-            if (j <= lastInit)
+            immutable uint[2] sp = ws.slotPrice[j];
+            if (!twoArrival)
             {
-                if (!twoArrival)
-                {
-                    if (price >= ws.slots[j][0].price)
-                        return;
-                }
-                else if (price >= ws.slots[j][0].price
-                    && price >= ws.slots[j][1].price)
-                {
+                if (price >= sp[0])
                     return;
-                }
+                ws.slotPrice[j][0] = price;
+                ws.slots[j][0] = V2OptSlot(price, cast(uint) prevPos, prevSlot,
+                    seqLitNz, hadMatch, litLen, mlen, mlen2, off, ofC, rep0Hint);
+                if (j > reach)
+                    reach = j;
+                return;
             }
-            else
-            {
-                ensureSlotRange(j);
-            }
+
+            if (price >= sp[0] && price >= sp[1])
+                return;
+
             V2OptSlot cand = V2OptSlot(price, cast(uint) prevPos, prevSlot,
                 seqLitNz, hadMatch, litLen, mlen, mlen2, off, ofC, rep0Hint);
-            if (price < ws.slots[j][0].price)
+            if (price < sp[0])
             {
-                if (twoArrival && ws.slots[j][0].price != uint.max
-                    && rep0Hint != ws.slots[j][0].rep0Hint)
+                if (sp[0] != uint.max && rep0Hint != ws.slots[j][0].rep0Hint)
+                {
+                    ws.slotPrice[j][1] = sp[0];
                     ws.slots[j][1] = ws.slots[j][0];
+                }
+                ws.slotPrice[j][0] = price;
                 ws.slots[j][0] = cand;
             }
-            else if (twoArrival && rep0Hint != ws.slots[j][0].rep0Hint
-                && price < ws.slots[j][1].price)
+            else if (rep0Hint != ws.slots[j][0].rep0Hint && price < sp[1])
             {
+                ws.slotPrice[j][1] = price;
                 ws.slots[j][1] = cand;
             }
             if (j > reach)
@@ -1004,11 +1001,12 @@ size_t optimalParseV2(
             immutable uint numSlots = twoArrival ? 2u : 1u;
             foreach (ubyte sIdx; 0 .. cast(ubyte) numSlots)
             {
+                immutable uint nodePrice = ws.slotPrice[i][sIdx];
+                if (nodePrice == uint.max)
+                    continue;
+                if (sIdx == 1 && nodePrice >= ws.slotPrice[i][0] + 7u * zphPriceOne)
+                    continue;
                 immutable auto node = ws.slots[i][sIdx];
-                if (node.price == uint.max)
-                    continue;
-                if (sIdx == 1 && node.price >= ws.slots[i][0].price + 12u * zphPriceOne)
-                    continue;
 
                 if (i > 0)
                     materializeReps(node,
@@ -1036,6 +1034,7 @@ size_t optimalParseV2(
                 void probeCompound(size_t basePos, uint firstLen, uint d,
                     ubyte firstOfC, uint firstTotalPrice)
                 {
+                    pragma(inline, true);
                     if (!tryMatchLitRep0 || d == 0 || d > window)
                         return;
                     immutable size_t afterLit = basePos + firstLen + 1;
@@ -1094,7 +1093,7 @@ size_t optimalParseV2(
                     if (len < minL)
                         continue;
 
-                    if (len >= niceLen)
+                    if (len >= effSuf)
                     {
                         uint fullLen = len;
                         if (maxLen > fullLen)
@@ -1115,35 +1114,35 @@ size_t optimalParseV2(
                         continue;
                     }
 
-                    immutable uint capRepL = k == 0 ? 24u : 12u;
+                    immutable uint capRepL = (sIdx == 0) ? (k == 0 ? 24u : 12u) : 8u;
                     immutable uint limL = len < capRepL ? len : capRepL;
                     foreach (uint l; minL .. limL + 1)
                     {
                         immutable uint tot = lit0Base + pr.mlPrice(litNz, l)
                             + pr.of[v2BucketByLen[l]][k];
                         relax(i + l, tot, i, sIdx, litNz, true, 0, l, 0, d, k, d);
-                        if (l == len)
+                        if (sIdx == 0 && l == len)
                             probeCompound(cur, l, d, k, tot);
                     }
                     if (len > capRepL)
                     {
-                        if (k == 0 && len - 1 > capRepL)
+                        if (sIdx == 0 && k == 0 && len - 1 > capRepL)
                         {
                             immutable uint l1 = len - 1;
                             immutable uint mb1 = l1 <= v2MlFastMax
                                 ? v2BucketByLen[l1]
                                 : v2OfBucket(v2MlCodeOf(l1 - 1));
-                            immutable uint tot1 = lit0Base + pr.mlPrice(litNz, l1)
-                                + pr.ofPrice(k, 0, mb1);
-                            relax(i + l1, tot1, i, sIdx, litNz, true, 0, l1, 0, d, k, d);
+                            relax(i + l1, lit0Base + pr.mlPrice(litNz, l1)
+                                + pr.of[mb1][k], i, sIdx, litNz, true, 0, l1, 0, d, k, d);
                         }
                         immutable uint mb = len <= v2MlFastMax
                             ? v2BucketByLen[len]
                             : v2OfBucket(v2MlCodeOf(len - 1));
                         immutable uint tot = lit0Base + pr.mlPrice(litNz, len)
-                            + pr.ofPrice(k, 0, mb);
+                            + pr.of[mb][k];
                         relax(i + len, tot, i, sIdx, litNz, true, 0, len, 0, d, k, d);
-                        probeCompound(cur, len, d, k, tot);
+                        if (sIdx == 0)
+                            probeCompound(cur, len, d, k, tot);
                     }
                 }
 
@@ -1160,7 +1159,14 @@ size_t optimalParseV2(
                     immutable ubyte ofC = cast(ubyte) mapDistToV2OffCode(
                         curReps, litNz, m.dist, ofx);
 
-                    if (len >= niceLen)
+                    immutable uint ofExtraP = ofC < 7 ? 0u
+                        : ((v2OffBitsTable[ofC] < 4)
+                            ? v2OffBitsTable[ofC] * zphPriceOne
+                            : (v2OffBitsTable[ofC] - 4u) * zphPriceOne
+                                + pr.al[ofx & 15u]);
+                    immutable uint lit0Extra = lit0Base + ofExtraP;
+
+                    if (len >= effSuf)
                     {
                         uint fullLen = len;
                         if (maxLen > fullLen)
@@ -1169,8 +1175,8 @@ size_t optimalParseV2(
                         immutable uint mb = fullLen <= v2MlFastMax
                             ? v2BucketByLen[fullLen]
                             : v2OfBucket(v2MlCodeOf(fullLen - 1));
-                        immutable uint tot = lit0Base + pr.mlPrice(litNz, fullLen)
-                            + pr.ofPrice(ofC, ofx, mb);
+                        immutable uint tot = lit0Extra + pr.mlPrice(litNz, fullLen)
+                            + pr.of[mb][ofC];
                         if (fullLen > longLen || (fullLen == longLen && tot < longPrice))
                         {
                             longLen = fullLen;
@@ -1182,16 +1188,12 @@ size_t optimalParseV2(
                     }
 
                     immutable bool probeTree = sIdx == 0;
-                    immutable uint capTreeL = len < 24u ? len : 24u;
-                    immutable uint ofExtraP = ofC < 7 ? 0u
-                        : ((v2OffBitsTable[ofC] < 4)
-                            ? v2OffBitsTable[ofC] * zphPriceOne
-                            : (v2OffBitsTable[ofC] - 4u) * zphPriceOne
-                                + pr.al[ofx & 15u]);
-                    immutable uint lit0Extra = lit0Base + ofExtraP;
+                    immutable uint maxTreeLim = (sIdx == 0 || blkLen <= 2048) ? 24u : 8u;
+                    immutable uint capTreeL = len < maxTreeLim ? len : maxTreeLim;
                     if (prevL < capTreeL)
                     {
-                        foreach (uint l; prevL + 1 .. capTreeL + 1)
+                        uint l = prevL + 1;
+                        while (l <= capTreeL)
                         {
                             immutable uint tot = lit0Extra + pr.mlPrice(litNz, l)
                                 + pr.of[v2BucketByLen[l]][ofC];
@@ -1199,6 +1201,7 @@ size_t optimalParseV2(
                                 m.dist, ofC, m.dist);
                             if (probeTree && l == len)
                                 probeCompound(cur, l, m.dist, ofC, tot);
+                            l += (blkLen > 2048 && l >= 12) ? 2u : 1u;
                         }
                     }
                     if (len > capTreeL)

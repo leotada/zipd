@@ -147,6 +147,8 @@ struct ZphV2EncState
     V2OptWorkspace optWs;
     V2Prices optPrices;
     V2Prices carriedPrices;
+    V2BlockStats carriedStats;
+    ulong carriedCostPerByte;
     bool haveCarriedPrices;
     EncSeq[] seqs;
     EncSeq[] seqsAlt;
@@ -197,12 +199,14 @@ private void ensureSlice(T)(ref T[] arr, size_t need) pure nothrow
 
 private uint load32(scope const(ubyte)[] d, size_t p) pure nothrow @nogc
 {
+    pragma(inline, true);
     return d[p] | (cast(uint) d[p + 1] << 8)
         | (cast(uint) d[p + 2] << 16) | (cast(uint) d[p + 3] << 24);
 }
 
 private uint hash4Bits(scope const(ubyte)[] d, size_t p, uint bits) pure nothrow @nogc
 {
+    pragma(inline, true);
     return (load32(d, p) * 2654435761u) >> (32 - bits);
 }
 
@@ -258,7 +262,7 @@ package V2LevelCfg v2LevelConfig(uint level, size_t inputLen, uint optWindowLog)
         V2LevelCfg(22, 19, 18,  16, 2, true,  V2ParserKind.lazy_,     64, 0, 1, false,  2u << 20,  0,  0,  0), // 3
         V2LevelCfg(23, 19,  0,  20, 0, true,  V2ParserKind.optimal1,  64, 1, 1, true,   2u << 20, 12,  6,  4), // 4
         V2LevelCfg(24, 20,  0,  32, 0, true,  V2ParserKind.optimal1,  96, 1, 1, true,   2u << 20, 16,  8,  6), // 5
-        V2LevelCfg(25, 20,  0,  48, 0, true,  V2ParserKind.optimal2, 128, 2, 1, true,   2u << 20, 20, 12,  8), // 6
+        V2LevelCfg(25, 20,  0,  48, 0, true,  V2ParserKind.optimal2, 128, 2, 1, true,   2u << 20, 20,  8,  6), // 6
         V2LevelCfg(26, 21,  0,  64, 0, true,  V2ParserKind.optimal2, 192, 2, 1, true,   4u << 20, 24, 16, 12), // 7
         V2LevelCfg(26, 21,  0,  96, 0, true,  V2ParserKind.optimal2, 192, 2, 1, true,   4u << 20, 28, 20, 16), // 8
         V2LevelCfg(28, 22,  0, 128, 0, true,  V2ParserKind.optimal2, 256, 2, 2, true,   4u << 20, 32, 24, 20), // 9
@@ -288,6 +292,7 @@ private uint findV2OffCode(
     uint offset,
     out uint ofx) pure nothrow @nogc
 {
+    pragma(inline, true);
     if (litLen > 0)
     {
         foreach (k; 0 .. zphV2NumReps)
@@ -327,6 +332,7 @@ private uint estimateOffBitsCost(
     uint litLen,
     uint offset) pure nothrow @nogc
 {
+    pragma(inline, true);
     uint ofx = 0;
     immutable uint code = findV2OffCode(reps, litLen, offset, ofx);
     if (code < 7)
@@ -363,6 +369,7 @@ private BestMatchAt probeBestMatch(
 
     void consider(uint off, uint len)
     {
+        pragma(inline, true);
         immutable uint ob = estimateOffBitsCost(reps, hasPendingLit ? 1 : 0, off);
         immutable uint mlC = v2MlCodeOf(len - 1);
         immutable int score = cast(int)(len * 8) - cast(int)(ob + v2MlBitsTable[mlC] + 6);
@@ -385,7 +392,8 @@ private BestMatchAt probeBestMatch(
             continue;
         immutable size_t src = pos - d;
         immutable size_t minL = (k == 0 && hasPendingLit) ? 1 : 2;
-        if (limit < minL || data[src] != data[pos])
+        if (limit < minL || data[src] != data[pos]
+            || (minL >= 2 && data[src + 1] != data[pos + 1]))
             continue;
         immutable uint len = zphCommonLen(data, src, pos, limit);
         if (len >= minL)
@@ -407,6 +415,7 @@ private BestMatchAt probeBestMatch(
     // Probe 4-byte hash chain matches.
     if (limit >= 4 && pos + 4 <= data.length)
     {
+        immutable uint val4 = load32(data, pos);
         uint cand = head[hash4Bits(data, pos, hashLog)];
         immutable size_t minPos = pos > window ? pos - window : 0;
         immutable size_t minChain = pos > chainMask ? pos - chainMask : 0;
@@ -414,15 +423,13 @@ private BestMatchAt probeBestMatch(
         {
             if (cand == zphNoPos || cand >= pos || cand < minPos || cand < minChain)
                 break;
-            if (best.len == 0 || (best.len < limit && data[cand + best.len] == data[pos + best.len]))
+            if ((best.len < 4 || (best.len < limit && data[cand + best.len] == data[pos + best.len]))
+                && load32(data, cand) == val4)
             {
-                immutable uint len = zphCommonLen(data, cand, pos, limit);
-                if (len >= 4)
-                {
-                    consider(cast(uint)(pos - cand), len);
-                    if (len >= limit)
-                        break;
-                }
+                immutable uint len = 4 + zphCommonLen(data, cand + 4, pos + 4, limit - 4);
+                consider(cast(uint)(pos - cand), len);
+                if (len >= limit)
+                    break;
             }
             cand = chain[cand & chainMask];
         }
@@ -530,6 +537,24 @@ private size_t parseV2LazyBlock(
                 insertHashUpTo(data, hashNext, mEnd, head, chain, head2,
                     cfg.hashLog, chainMask);
             }
+        }
+        else if (cfg.lazySteps == 0 && cur.len > 16)
+        {
+            insertHashUpTo(data, hashNext, pos + 1, head, chain, head2,
+                cfg.hashLog, chainMask);
+            immutable size_t last4 = data.length >= 4 ? data.length - 3 : 0;
+            immutable size_t strideEnd = (mEnd > 2 ? mEnd - 2 : 0) < last4
+                ? (mEnd > 2 ? mEnd - 2 : 0)
+                : last4;
+            for (; hashNext < strideEnd; hashNext += 2)
+            {
+                immutable uint h = hash4Bits(data, hashNext, cfg.hashLog);
+                chain[hashNext & chainMask] = head[h];
+                head[h] = cast(uint) hashNext;
+            }
+            if (mEnd > 2)
+                insertHashUpTo(data, hashNext, mEnd, head, chain, head2,
+                    cfg.hashLog, chainMask);
         }
         pos = mEnd;
         anchor = pos;
@@ -2642,6 +2667,7 @@ package Result!size_t encodeV2SyncGroupBlocks(
         size_t nSeq = 0;
         uint[7] newReps = void;
         V2BlockStats bestStats;
+        ulong bestCost = 0;
         if (cfg.parser == V2ParserKind.lazy_)
         {
             nSeq = parseV2LazyBlock(st, lzAll, bs, be, hashNext, cfg,
@@ -2649,11 +2675,12 @@ package Result!size_t encodeV2SyncGroupBlocks(
         }
         else
         {
+            immutable uint optSufLen = opts.level == 6 ? 48u : cfg.niceLen;
             collectV2BlockMatchesRmf(lzAll, bs, be, rmfTable, window,
                 cfg.niceLen, cfg.rmfSteps, cfg.chain4Steps,
                 st.head2[0 .. 65_536], st.head3[0 .. 65_536],
                 st.head4[0 .. 65_536], st.chain4[0 .. 262_144],
-                st.mStart, st.mList);
+                st.mStart, st.mList, optSufLen);
 
             immutable bool twoArr = cfg.parser == V2ParserKind.optimal2;
             size_t runOpt(bool fresh, ref uint[7] outR, out V2BlockStats bSt,
@@ -2674,7 +2701,7 @@ package Result!size_t encodeV2SyncGroupBlocks(
                     uint[7] curR = void;
                     immutable size_t ns = optimalParseV2(st.optWs, st.optPrices,
                         lzAll, bs, be, st.mStart, st.mList, st.reps, curR,
-                        st.seqs, cfg.niceLen, window, twoArr, twoArr);
+                        st.seqs, cfg.niceLen, window, twoArr, twoArr, optSufLen);
                     V2BlockStats curSt;
                     ulong curCost = 0;
                     analyzeV2BlockCost(st, lzAll, bs, be, st.seqs[0 .. ns],
@@ -2688,6 +2715,21 @@ package Result!size_t encodeV2SyncGroupBlocks(
                         bestPSt = curSt;
                         if (pass + 1 < cfg.passes)
                         {
+                            if (!fresh && cfg.passes == 2 && opts.level <= 6)
+                            {
+                                immutable ulong blkSz = be - bs;
+                                immutable ulong curCpb = curCost / (blkSz > 0 ? blkSz : 1);
+                                immutable ulong prevCpb = st.carriedCostPerByte;
+                                immutable ulong diffCpb = curCpb > prevCpb
+                                    ? curCpb - prevCpb : prevCpb - curCpb;
+                                if (curSt.transform == st.carriedStats.transform
+                                    && curSt.context == st.carriedStats.context
+                                    && curSt.kLog == st.carriedStats.kLog
+                                    && diffCpb * 8 <= prevCpb)
+                                {
+                                    break;
+                                }
+                            }
                             ensureSlice(st.seqsPassAlt, ns);
                             st.seqsPassAlt[0 .. ns] = st.seqs[0 .. ns];
                         }
@@ -2708,7 +2750,6 @@ package Result!size_t encodeV2SyncGroupBlocks(
                 return bestN;
             }
 
-            ulong bestCost = 0;
             nSeq = runOpt(!st.haveCarriedPrices, newReps, bestStats, bestCost);
             if (st.haveCarriedPrices && cfg.tries > 1)
             {
@@ -2735,6 +2776,7 @@ package Result!size_t encodeV2SyncGroupBlocks(
                     nSeq = nB;
                     newReps = repsB;
                     bestStats = statsB;
+                    bestCost = costB;
                 }
             }
         }
@@ -2770,6 +2812,8 @@ package Result!size_t encodeV2SyncGroupBlocks(
         if (cfg.parser != V2ParserKind.lazy_)
         {
             st.carriedPrices.build(bestStats);
+            st.carriedStats = bestStats;
+            st.carriedCostPerByte = decSize > 0 ? (bestCost / decSize) : 0;
             st.haveCarriedPrices = true;
         }
 

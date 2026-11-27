@@ -221,15 +221,91 @@ private void refineRmfBucket(
         immutable uint d = t.depth;
         scope uint[] g = sortedPos[off .. off + len];
 
+        if (d >= 14)
+        {
+            foreach (i; 1 .. len)
+            {
+                immutable uint p = g[i];
+                immutable uint prev = g[i - 1];
+                if (p - prev <= window)
+                    updateRmfLink(table, p, 14, prev);
+            }
+            continue;
+        }
+
+        if (len == 2)
+        {
+            immutable uint p = g[1];
+            immutable uint prev = g[0];
+            if (p - prev <= window)
+            {
+                immutable size_t rem = data.length - p;
+                immutable size_t leafCap = niceLen < 20 ? niceLen : 20;
+                immutable size_t maxL = leafCap < rem ? leafCap : rem;
+                if (maxL >= 4 && (d >= 4 || load32LE(data, prev) == load32LE(data, p)))
+                {
+                    immutable size_t base = d >= 4 ? d : 4;
+                    immutable uint l = cast(uint)(base + zphCommonLen(
+                        data, prev + base, p + base, maxL - base));
+                    if (l >= 4)
+                        updateRmfLink(table, p, l, prev);
+                }
+            }
+            continue;
+        }
+
         if (len <= 32 || d >= maxRadixDepth)
         {
-            immutable size_t leafScan = len <= 12 ? len : 12;
             immutable size_t base = d >= 4 ? d : 4;
+            immutable size_t leafCap = niceLen < 20 ? niceLen : 20;
+            if (d < 4 && len <= 32)
+            {
+                uint[32] tags = void;
+                foreach (k; 0 .. len)
+                    tags[k] = load32LE(data, g[k]);
+                foreach (i; 1 .. len)
+                {
+                    immutable uint p = g[i];
+                    immutable uint tagP = tags[i];
+                    immutable size_t rem = data.length - p;
+                    immutable size_t maxL = leafCap < rem ? leafCap : rem;
+                    if (maxL < 4)
+                        continue;
+                    uint bestLen = 0;
+                    uint bestPrev = 0;
+                    immutable size_t jMin = i > 12 ? i - 12 : 0;
+                    for (size_t j = i; j-- > jMin;)
+                    {
+                        if (tags[j] != tagP)
+                            continue;
+                        immutable uint prev = g[j];
+                        if (p - prev > window)
+                            break;
+                        if (bestLen >= 4 && bestLen < maxL
+                            && data[prev + bestLen] != data[p + bestLen])
+                            continue;
+                        immutable uint l = cast(uint)(4 + zphCommonLen(
+                            data, prev + 4, p + 4, maxL - 4));
+                        if (l > bestLen)
+                        {
+                            bestLen = l;
+                            bestPrev = prev;
+                            if (l >= maxL)
+                                break;
+                        }
+                    }
+                    if (bestLen >= 4)
+                        updateRmfLink(table, p, bestLen, bestPrev);
+                }
+                continue;
+            }
+
+            immutable size_t leafScan = len <= 6 ? len : 6;
             foreach (i; 1 .. len)
             {
                 immutable uint p = g[i];
                 immutable size_t rem = data.length - p;
-                immutable size_t maxL = niceLen < rem ? niceLen : rem;
+                immutable size_t maxL = leafCap < rem ? leafCap : rem;
                 if (maxL < 4)
                     continue;
                 uint bestLen = 0;
@@ -241,6 +317,9 @@ private void refineRmfBucket(
                     if (p - prev > window)
                         break;
                     if (d < 4 && load32LE(data, prev) != load32LE(data, p))
+                        continue;
+                    if (bestLen >= 4 && bestLen < maxL
+                        && data[prev + bestLen] != data[p + bestLen])
                         continue;
                     immutable uint l = cast(uint)(base + zphCommonLen(
                         data, prev + base, p + base, maxL - base));
@@ -321,6 +400,8 @@ private final class RmfStage2Pool
     uint[] table;
     uint[65_536] bucketOff;
     uint[65_536] bucketCnt;
+    uint[] heavyBuckets;
+    size_t nextHeavy;
     size_t window;
     uint maxRadixDepth;
     uint niceLen;
@@ -345,12 +426,29 @@ private void stage2Worker(RmfStage2Pool pool) @safe nothrow
     RmfTask[] stack;
     while (true)
     {
+        size_t hIdx = size_t.max;
         uint bStart = 0;
         mutexLock(pool.mtx);
-        bStart = pool.nextBucket;
-        if (bStart < 65_536)
-            pool.nextBucket = bStart + 64u > 65_536u ? 65_536u : bStart + 64u;
+        if (pool.nextHeavy < pool.heavyBuckets.length)
+        {
+            hIdx = pool.nextHeavy++;
+        }
+        else
+        {
+            bStart = pool.nextBucket;
+            if (bStart < 65_536)
+                pool.nextBucket = bStart + 64u > 65_536u ? 65_536u : bStart + 64u;
+        }
         mutexUnlock(pool.mtx);
+
+        if (hIdx != size_t.max)
+        {
+            immutable uint b = pool.heavyBuckets[hIdx];
+            refineRmfBucket(pool.data, pool.bucketOff[b], pool.bucketCnt[b],
+                pool.window, pool.maxRadixDepth, pool.niceLen, pool.sortedPos,
+                pool.table, tmpBuf, stack);
+            continue;
+        }
 
         if (bStart >= 65_536)
             break;
@@ -359,7 +457,7 @@ private void stage2Worker(RmfStage2Pool pool) @safe nothrow
         foreach (b; bStart .. bEnd)
         {
             immutable uint cnt = pool.bucketCnt[b];
-            if (cnt >= 2)
+            if (cnt >= 2 && cnt < 1024)
                 refineRmfBucket(pool.data, pool.bucketOff[b], cnt, pool.window,
                     pool.maxRadixDepth, pool.niceLen, pool.sortedPos, pool.table,
                     tmpBuf, stack);
@@ -458,6 +556,8 @@ void buildV2Rmf(
                 bSum += pool1.stripeCounts[s][b];
             }
             pool2.bucketCnt[b] = bSum;
+            if (bSum >= 1024)
+                pool2.heavyBuckets ~= cast(uint) b;
             totalActive += bSum;
         }
 
@@ -595,8 +695,10 @@ void collectV2BlockMatchesRmf(
     scope uint[] head4,
     scope uint[] chain4,
     ref uint[] mStart,
-    ref V2Match[] mList) pure nothrow
+    ref V2Match[] mList,
+    uint stopLen = 0) pure nothrow
 {
+    immutable uint effStop = (stopLen > 0 && stopLen < niceLen) ? stopLen : niceLen;
     immutable size_t len = blockEnd - blockStart;
     if (mStart.length < len + 1)
         mStart = new uint[len + 1];
@@ -684,9 +786,15 @@ void collectV2BlockMatchesRmf(
                         && data[c3 + 1] == data[pos + 1]
                         && data[c3 + 2] == data[pos + 2])
                     {
-                        immutable uint l3 = 3 + zphCommonLen(data, c3 + 3, pos + 3,
-                            searchLim - 3);
-                        record(l3, cast(uint)(pos - c3));
+                        immutable uint dist3 = cast(uint)(pos - c3);
+                        if (n == 0 || maxLen < 3 || dist3 < tmp[n - 1].dist
+                            || (maxLen < searchLim
+                                && data[c3 + maxLen] == data[pos + maxLen]))
+                        {
+                            immutable uint l3 = 3 + zphCommonLen(data, c3 + 3,
+                                pos + 3, searchLim - 3);
+                            record(l3, dist3);
+                        }
                     }
                 }
 
@@ -700,36 +808,48 @@ void collectV2BlockMatchesRmf(
 
                     uint cSteps = chain4Steps;
                     immutable uint lim4 = cast(uint) searchLim;
+                    immutable uint val4 = load32LE(data, pos);
                     while (cur4 != v2OptNoPos && cur4 < pos
                         && pos - cur4 <= 262_144 && pos - cur4 <= window
                         && cSteps-- > 0)
                     {
-                        if (load32LE(data, cur4) == load32LE(data, pos))
+                        immutable uint d4 = cast(uint)(pos - cur4);
+                        if ((n == 0 || d4 < tmp[n - 1].dist
+                                || (maxLen < lim4
+                                    && data[cur4 + maxLen] == data[pos + maxLen]))
+                            && load32LE(data, cur4) == val4)
                         {
                             immutable uint l4 = 4 + zphCommonLen(data, cur4 + 4,
                                 pos + 4, lim4 - 4);
-                            record(l4, cast(uint)(pos - cur4));
-                            if (l4 >= lim4)
+                            record(l4, d4);
+                            if (l4 >= effStop || l4 >= lim4)
                                 break;
                         }
                         cur4 = chain4[cur4 & 0x3FFFFu];
                     }
 
                     // 4) Compact RMF link walk across full window
-                    if (maxLen < lim4)
+                    if (maxLen < lim4 && maxLen < effStop)
                     {
                         uint rEnt = rmfTable[pos];
-                        uint rSteps = rmfSteps;
+                        uint rSteps = (maxLen >= 24 && rmfSteps > 4)
+                            ? (rmfSteps + 1) / 2
+                            : rmfSteps;
                         while (rEnt != v2RmfNoLink && rSteps-- > 0)
                         {
                             immutable uint prev = rEnt & v2RmfPosMask;
                             if (prev >= pos || pos - prev > window)
                                 break;
-                            immutable uint lr = 4 + zphCommonLen(data, prev + 4,
-                                pos + 4, lim4 - 4);
-                            record(lr, cast(uint)(pos - prev));
-                            if (lr >= lim4)
-                                break;
+                            immutable uint dr = cast(uint)(pos - prev);
+                            if (n == 0 || dr < tmp[n - 1].dist
+                                || data[prev + maxLen] == data[pos + maxLen])
+                            {
+                                immutable uint lr = 4 + zphCommonLen(data,
+                                    prev + 4, pos + 4, lim4 - 4);
+                                record(lr, dr);
+                                if (lr >= effStop || lr >= lim4)
+                                    break;
+                            }
                             rEnt = rmfTable[prev];
                         }
                     }
